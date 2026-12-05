@@ -39,6 +39,7 @@ export interface MonthlyBill {
   discount_amount: number;
   remaining_amount: number;
   status: "CURRENT" | "DUE" | "PARTIALLY_PAID" | "PAID";
+  coverage_kind: "cycle" | "custom";
 }
 
 export interface PaymentAllocation {
@@ -59,6 +60,12 @@ export interface PaymentSummary {
   membership_expiry_date: string | null;
   previous_dues: number;
   current_month_fee: number;
+  paid_through: string | null;
+  coverage_end: string | null;
+  last_payment_date: string | null;
+  days_since_last_payment: number | null;
+  days_left: number | null;
+  billing_timing: "prepaid" | "postpaid";
   bills: MonthlyBill[];
 }
 
@@ -118,6 +125,34 @@ export interface CreateAdvancePaymentRequest {
   payment_date?: string | null;
   payment_month?: string | null;
   note?: string | null;
+  idempotency_key?: string | null;
+}
+
+export interface CustomCoveragePreview {
+  member_id: string;
+  membership_plan_id: string;
+  plan_name: string;
+  agreed_fee: number;
+  billing_cycle_days: number;
+  from_date: string;
+  to_date: string;
+  days: number;
+  amount: number;
+  next_start_date: string;
+  overlaps: boolean;
+  error: string | null;
+}
+
+export interface CreateCustomPaymentRequest {
+  member_id: string;
+  membership_plan_id: string;
+  from_date: string;
+  to_date: string;
+  payment_method: string;
+  payment_date?: string | null;
+  payment_month?: string | null;
+  notes?: string | null;
+  expected_amount?: number | null;
   idempotency_key?: string | null;
 }
 
@@ -183,6 +218,24 @@ export async function createAdvancePayment(
   request: CreateAdvancePaymentRequest,
 ): Promise<PaymentResponse> {
   return invokeCommand<PaymentResponse>("create_advance_payment", { request });
+}
+
+export async function previewCustomPayment(
+  memberId: string,
+  fromDate: string,
+  toDate: string,
+): Promise<CustomCoveragePreview> {
+  return invokeCommand<CustomCoveragePreview>("preview_custom_payment", {
+    memberId,
+    fromDate,
+    toDate,
+  });
+}
+
+export async function createCustomPayment(
+  request: CreateCustomPaymentRequest,
+): Promise<PaymentResponse> {
+  return invokeCommand<PaymentResponse>("create_custom_payment", { request });
 }
 
 export async function voidPayment(id: string, reason: string): Promise<PaymentResponse> {

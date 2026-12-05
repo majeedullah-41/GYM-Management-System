@@ -16,6 +16,7 @@ pub struct MonthlyBillResponse {
     pub discount_amount: i64,
     pub remaining_amount: i64,
     pub status: String,
+    pub coverage_kind: String,
 }
 
 impl From<MonthlyBill> for MonthlyBillResponse {
@@ -33,6 +34,7 @@ impl From<MonthlyBill> for MonthlyBillResponse {
             discount_amount: bill.discount_amount,
             remaining_amount: bill.expected_amount - bill.paid_amount - bill.discount_amount,
             status: bill.status,
+            coverage_kind: bill.coverage_kind,
         }
     }
 }
@@ -48,6 +50,11 @@ pub struct MembershipBillingSummary {
     pub previous_dues: i64,
     pub current_month_fee: i64,
     pub total_outstanding: i64,
+    pub paid_through: Option<String>,
+    pub coverage_end: Option<String>,
+    pub last_payment_date: Option<String>,
+    pub days_since_last_payment: Option<i64>,
+    pub days_left: Option<i64>,
     pub bills: Vec<MonthlyBillResponse>,
 }
 

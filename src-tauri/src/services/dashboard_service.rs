@@ -1,4 +1,4 @@
-use chrono::{Datelike, Duration, Local, Utc};
+use chrono::{Datelike, Local, Utc};
 use rusqlite::{params, Connection};
 
 use crate::dto::dashboard::{DashboardSummary, ExpiringMember};
@@ -49,30 +49,35 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
 
     for member in &all_members {
         let billing = crate::services::billing_service::get_billing_summary(conn, &member.id)?;
-        let membership = member_repository::get_latest_membership_info(conn, &member.id)?;
         let outstanding = billing.total_outstanding;
-        if billing.membership_status.as_deref() == Some("active") {
-            active_members += 1;
-        } else if let Some(ref expiry_str) = membership.2 {
-            if let Ok(expiry) = chrono::NaiveDate::parse_from_str(expiry_str, "%Y-%m-%d") {
-                if expiry < today {
-                    expired_members += 1;
-                } else if expiry <= today + Duration::days(7) {
-                    expiring_soon += 1;
-                    let days = (expiry - today).num_days();
-                    expiring_members_list.push(ExpiringMember {
-                        id: member.id.clone(),
-                        member_number: member.member_number.clone(),
-                        full_name: crate::utils::formatting::capitalize_name(&member.full_name),
-                        plan_name: membership.0.clone().map(|v| crate::utils::formatting::capitalize_name(&v)),
-                        membership_expiry_date: membership.2.clone(),
-                        days_remaining: days,
-                        outstanding,
-                    });
-                } else {
-                    active_members += 1;
+        let status = crate::services::member_service::status_from_billing(
+            billing.coverage_end.as_deref(),
+            billing.membership_status.as_deref(),
+        );
+        match status.as_deref() {
+            Some("active") => active_members += 1,
+            Some("expiring") => {
+                expiring_soon += 1;
+                if let Some(ref expiry_str) = billing.coverage_end {
+                    if let Ok(expiry) = chrono::NaiveDate::parse_from_str(expiry_str, "%Y-%m-%d") {
+                        let days = (expiry - today).num_days();
+                        expiring_members_list.push(ExpiringMember {
+                            id: member.id.clone(),
+                            member_number: member.member_number.clone(),
+                            full_name: crate::utils::formatting::capitalize_name(&member.full_name),
+                            plan_name: billing
+                                .plan_name
+                                .clone()
+                                .map(|v| crate::utils::formatting::capitalize_name(&v)),
+                            membership_expiry_date: billing.coverage_end.clone(),
+                            days_remaining: days,
+                            outstanding,
+                        });
+                    }
                 }
             }
+            Some("expired") => expired_members += 1,
+            _ => {}
         }
     }
 
@@ -104,13 +109,13 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
         .iter()
         .take(5)
         .map(|m| {
-            let membership =
-                crate::repositories::member_repository::get_latest_membership_info(conn, &m.id)?;
             let billing = crate::services::billing_service::get_billing_summary(conn, &m.id)?;
             let outstanding = billing.total_outstanding;
-            let status = billing
-                .membership_status
-                .unwrap_or_else(|| compute_status(&membership.2, today));
+            let status = crate::services::member_service::status_from_billing(
+                billing.coverage_end.as_deref(),
+                billing.membership_status.as_deref(),
+            )
+            .unwrap_or_else(|| "expired".to_string());
             Ok(MemberResponse {
                 id: m.id.clone(),
                 member_number: m.member_number.clone(),
@@ -126,12 +131,13 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
                 is_archived: m.is_archived,
                 admission_date: m.admission_date.clone(),
                 membership_plan_id: m.membership_plan_id.clone(),
-                membership_plan_name: membership.0.map(|v| crate::utils::formatting::capitalize_name(&v)),
-                membership_start_date: membership.1,
-                membership_expiry_date: membership.2,
+                membership_plan_name: billing.plan_name.map(|v| crate::utils::formatting::capitalize_name(&v)),
+                membership_start_date: billing.enrollment_date,
+                membership_expiry_date: billing.coverage_end,
                 membership_status: Some(status),
                 monthly_fee: (billing.monthly_fee > 0).then_some(billing.monthly_fee),
                 outstanding_balance: outstanding,
+                days_since_last_payment: billing.days_since_last_payment,
                 is_paid: outstanding <= 0,
                 created_at: m.created_at.clone(),
                 updated_at: m.updated_at.clone(),
@@ -186,25 +192,6 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
         recent_members: recent_members_raw,
         expiring_members: expiring_members_list,
     })
-}
-
-fn compute_status(expiry: &Option<String>, today: chrono::NaiveDate) -> String {
-    match expiry {
-        None => "expired".to_string(),
-        Some(ref exp) => {
-            if let Ok(expiry_date) = chrono::NaiveDate::parse_from_str(exp, "%Y-%m-%d") {
-                if expiry_date < today {
-                    "expired".to_string()
-                } else if expiry_date <= today + Duration::days(7) {
-                    "expiring".to_string()
-                } else {
-                    "active".to_string()
-                }
-            } else {
-                "expired".to_string()
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -308,7 +295,9 @@ mod tests {
         let conn = test_db();
         let now = crate::utils::dates::now_iso8601();
         let today = Utc::now().date_naive();
-        let expiry = (today + Duration::days(3)).format("%Y-%m-%d").to_string();
+        let billing_start = (today - chrono::Duration::days(26))
+            .format("%Y-%m-%d")
+            .to_string();
 
         let member_id = "m1";
         let plan_id = "p1";
@@ -325,20 +314,11 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO payments (id, receipt_number, member_id, amount, payment_method, \
-             payment_date, membership_plan_id, membership_start_date, membership_expiry_date, \
-             created_at, updated_at) \
-             VALUES (?1, ?2, ?3, 2000, 'Cash', ?4, ?5, ?4, ?6, ?7, ?8)",
-            params![
-                "pay1",
-                "RCP-000001",
-                member_id,
-                now,
-                plan_id,
-                expiry,
-                now,
-                now
-            ],
+            "INSERT INTO memberships (id, member_id, membership_plan_id, enrollment_date, \
+             billing_start_date, agreed_fee, status, status_changed_at, ended_at, created_at, \
+             updated_at, billing_cycle_days) \
+             VALUES (?1, ?2, ?3, ?4, ?4, 2000, 'active', ?5, NULL, ?5, ?5, 30)",
+            params!["ms1", member_id, plan_id, billing_start, now],
         )
         .unwrap();
 

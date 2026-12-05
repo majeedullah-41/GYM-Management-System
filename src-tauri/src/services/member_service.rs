@@ -1,4 +1,3 @@
-#[cfg(test)]
 use chrono::{Duration, NaiveDate, Utc};
 use rusqlite::Connection;
 
@@ -477,13 +476,17 @@ fn get_membership_info(conn: &Connection, member_id: &str) -> Result<MembershipI
     let billing = crate::services::billing_service::get_billing_summary(conn, member_id)?;
     let plan_name = billing.plan_name;
     let start_date = billing.enrollment_date;
-    let expiry_date = None;
+    let expiry_date = billing.coverage_end;
     // Net balance: dues still owed minus any prepaid (advance) credit. A paid
     // ahead member therefore surfaces a negative balance here.
     let advance_credit =
         crate::services::billing_service::advance_credit(conn, member_id)?;
     let outstanding = billing.total_outstanding - advance_credit;
-    let status = billing.membership_status;
+    let status = match billing.membership_status.as_deref() {
+        Some("active") => compute_membership_status(expiry_date.as_deref())
+            .or_else(|| Some("active".to_string())),
+        other => other.map(str::to_string),
+    };
 
     Ok(MembershipInfo {
         plan_name,
@@ -492,11 +495,11 @@ fn get_membership_info(conn: &Connection, member_id: &str) -> Result<MembershipI
         status,
         monthly_fee: (billing.monthly_fee > 0).then_some(billing.monthly_fee),
         outstanding_balance: outstanding,
+        days_since_last_payment: billing.days_since_last_payment,
     })
 }
 
-#[cfg(test)]
-fn compute_membership_status(expiry_date: Option<&str>) -> Option<String> {
+pub(crate) fn compute_membership_status(expiry_date: Option<&str>) -> Option<String> {
     let expiry_str = expiry_date?;
     let today = Utc::now().date_naive();
     let expiry = NaiveDate::parse_from_str(expiry_str, "%Y-%m-%d").ok()?;
@@ -507,6 +510,20 @@ fn compute_membership_status(expiry_date: Option<&str>) -> Option<String> {
         Some("expiring".to_string())
     } else {
         Some("active".to_string())
+    }
+}
+
+/// Derive the display status from the billing ledger's coverage end, falling
+/// back to the stored membership status when the member has no coverage yet.
+pub(crate) fn status_from_billing(
+    coverage_end: Option<&str>,
+    membership_status: Option<&str>,
+) -> Option<String> {
+    match membership_status {
+        Some("active") => compute_membership_status(coverage_end)
+            .or_else(|| Some("active".to_string())),
+        Some(_) => Some("expired".to_string()),
+        None => compute_membership_status(coverage_end),
     }
 }
 
@@ -522,6 +539,13 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         migrations::run_migrations(&mut conn).unwrap();
+        crate::repositories::settings_repository::save_billing_settings(
+            &conn,
+            &crate::repositories::settings_repository::BillingSettings {
+                timing: "prepaid".into(),
+            },
+        )
+        .unwrap();
         conn
     }
 

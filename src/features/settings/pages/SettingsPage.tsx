@@ -16,6 +16,7 @@ import {
   Printer,
   Database,
   ShieldCheck,
+  Wallet,
 } from "lucide-react";
 import { WhatsAppIcon } from "../../../components/whatsapp/WhatsAppIcon";
 import { Button } from "../../../components/ui/Button";
@@ -54,6 +55,7 @@ import type { AuthUser } from "../../../lib/api/auth";
 import { UserInformationTab } from "../components/UserInformationTab";
 import { MemberFormSettingsTab } from "../components/MemberFormSettingsTab";
 import { PaymentFormSettingsTab } from "../components/PaymentFormSettingsTab";
+import { BillingSettingsTab } from "../components/BillingSettingsTab";
 import { WhatsAppSettingsTab } from "../components/WhatsAppSettingsTab";
 import { RestoreBackupSection } from "../components/RestoreBackupSection";
 import { ReceiptPaper } from "../../receipts/components/ReceiptPaper";
@@ -67,6 +69,7 @@ type Tab =
   | "plans"
   | "member-form"
   | "payment-form"
+  | "billing"
   | "receipts"
   | "whatsapp"
   | "data"
@@ -80,6 +83,7 @@ const TABS: { key: Tab; label: string; icon: IconComponent }[] = [
   { key: "plans", label: "Membership Plans", icon: CreditCard },
   { key: "member-form", label: "Member Form", icon: FileText },
   { key: "payment-form", label: "Payment Form", icon: Receipt },
+  { key: "billing", label: "Billing", icon: Wallet },
   { key: "receipts", label: "Receipts", icon: Printer },
   { key: "whatsapp", label: "WhatsApp", icon: WhatsAppIcon },
   { key: "data", label: "Data & Backup", icon: Database },
@@ -176,6 +180,7 @@ export function SettingsPage({
           {activeTab === "plans" && <PlansTab />}
           {activeTab === "member-form" && <MemberFormSettingsTab />}
           {activeTab === "payment-form" && <PaymentFormSettingsTab />}
+          {activeTab === "billing" && <BillingSettingsTab />}
           {activeTab === "receipts" && <ReceiptsTab settings={settings} onSave={setSettings} />}
           {activeTab === "whatsapp" && <WhatsAppSettingsTab />}
           {activeTab === "data" && (

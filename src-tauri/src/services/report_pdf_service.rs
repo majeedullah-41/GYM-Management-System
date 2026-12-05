@@ -382,6 +382,30 @@ pub fn render_report_pdf(
                 ));
             }
         }
+
+        if !inv.sales.is_empty() {
+            lines.push(LineItem::divider());
+            lines.push(LineItem::text("PERIOD POS SALES", font_size, true, Align::Left));
+            lines.push(LineItem::table_row(
+                &["Date", "Invoice", "Customer", "Item", "Qty", "Amount", "Profit"],
+                &[15.0, 15.0, 20.0, 20.0, 8.0, 11.0, 11.0],
+            ));
+            for s in &inv.sales {
+                let d = s.sale_date.split('T').next().unwrap_or(&s.sale_date);
+                lines.push(LineItem::table_row(
+                    &[
+                        d,
+                        &s.invoice_number,
+                        &truncate(&s.customer_name, 16),
+                        &truncate(&s.item_name, 16),
+                        &s.quantity.to_string(),
+                        &format!("Rs. {}", fmt_amt(s.total_amount)),
+                        &format!("Rs. {}", fmt_amt(s.profit)),
+                    ],
+                    &[15.0, 15.0, 20.0, 20.0, 8.0, 11.0, 11.0],
+                ));
+            }
+        }
     }
 
     // ── SUPPLIERS & OUTSTANDING DUES ──
@@ -427,6 +451,30 @@ pub fn render_report_pdf(
                         &format!("Rs. {}", fmt_amt(s.total_due)),
                     ],
                     &[26.0, 22.0, 18.0, 17.0, 17.0],
+                ));
+            }
+        }
+
+        if !sup.purchases.is_empty() {
+            lines.push(LineItem::divider());
+            lines.push(LineItem::text("PERIOD PURCHASES LOG", font_size, true, Align::Left));
+            lines.push(LineItem::table_row(
+                &["Date", "Invoice", "Supplier", "Item", "Qty", "Total", "Due"],
+                &[15.0, 15.0, 20.0, 20.0, 8.0, 11.0, 11.0],
+            ));
+            for p in &sup.purchases {
+                let d = p.purchase_date.split('T').next().unwrap_or(&p.purchase_date);
+                lines.push(LineItem::table_row(
+                    &[
+                        d,
+                        &p.invoice_number,
+                        &truncate(&p.supplier_name, 16),
+                        &truncate(&p.item_name, 16),
+                        &p.quantity.to_string(),
+                        &format!("Rs. {}", fmt_amt(p.total_amount)),
+                        &format!("Rs. {}", fmt_amt(p.due_amount)),
+                    ],
+                    &[15.0, 15.0, 20.0, 20.0, 8.0, 11.0, 11.0],
                 ));
             }
         }
@@ -702,8 +750,12 @@ impl LineItem {
 }
 
 fn fmt_amt(amount: i64) -> String {
-    let digits = amount.to_string();
-    let mut out = String::new();
+    let negative = amount < 0;
+    let digits = amount.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if negative {
+        out.push('-');
+    }
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
             out.push(',');

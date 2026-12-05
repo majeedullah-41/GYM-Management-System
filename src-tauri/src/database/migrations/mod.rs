@@ -101,6 +101,11 @@ Migration {
             sql: include_str!("018_supplements_and_inventory.sql"),
             with_foreign_keys_off: false,
         },
+        Migration {
+            id: "019_dynamic_coverage",
+            sql: include_str!("019_dynamic_coverage.sql"),
+            with_foreign_keys_off: true,
+        },
     ]
 }
 

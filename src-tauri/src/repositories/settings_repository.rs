@@ -74,12 +74,27 @@ impl Default for BackupSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BillingSettings {
+    /// "prepaid" charges each period at its start; "postpaid" charges at its end.
+    pub timing: String,
+}
+
+impl Default for BillingSettings {
+    fn default() -> Self {
+        Self {
+            timing: "postpaid".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AllSettings {
     pub gym: GymSettings,
     pub receipt: ReceiptSettings,
     pub print: PrintSettings,
     pub backup: BackupSettings,
+    pub billing: BillingSettings,
 }
 
 pub const MEMBER_FORM_REQUIRED_FIELD: &str = "full_name";
@@ -413,7 +428,29 @@ pub fn get_all_settings(conn: &Connection) -> Result<AllSettings, AppError> {
         receipt: get_receipt_settings(conn)?,
         print: get_print_settings(conn)?,
         backup: get_backup_settings(conn),
+        billing: get_billing_settings(conn),
     })
+}
+
+pub fn get_billing_settings(conn: &Connection) -> BillingSettings {
+    let timing = match get_setting(conn, "billing_timing") {
+        Ok(value) if value == "prepaid" => "prepaid".to_string(),
+        _ => "postpaid".to_string(),
+    };
+    BillingSettings { timing }
+}
+
+pub fn save_billing_settings(
+    conn: &Connection,
+    settings: &BillingSettings,
+) -> Result<(), AppError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let timing = if settings.timing == "prepaid" {
+        "prepaid"
+    } else {
+        "postpaid"
+    };
+    set_setting(conn, "billing_timing", timing, &now)
 }
 
 pub fn get_backup_settings(conn: &Connection) -> BackupSettings {

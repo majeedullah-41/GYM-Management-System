@@ -5,12 +5,12 @@ import { Button } from "../../../components/ui/Button";
 import { Select } from "../../../components/ui/Select";
 import { useToast } from "../../../components/feedback/ToastProvider";
 import {
+  createCustomPayment,
   createPayment,
-  createAdvancePayment,
   getPaymentSummary,
   listMemberPayments,
-  previewAdvancePayment,
-  type AdvancePaymentPreview,
+  previewCustomPayment,
+  type CustomCoveragePreview,
   type PaymentResponse,
   type PaymentSummary,
 } from "../../../lib/api/payments";
@@ -49,7 +49,12 @@ function planCadence(plan: PlanResponse) {
   return `per ${plan.duration_days} days`;
 }
 
-const QUICK_PERIOD_OPTIONS = [1, 3, 6, 12];
+function addDays(date: string, days: number) {
+  const [year, month, day] = date.split("-").map(Number);
+  const value = new Date(Date.UTC(year, month - 1, day));
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().split("T")[0];
+}
 
 export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPaymentRecorded }: Props) {
   const { addToast } = useToast();
@@ -59,6 +64,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
   const [selectedMember, setSelectedMember] = useState<MemberResponse | null>(null);
   const memberDropdownRef = useRef<HTMLDivElement>(null);
   const requestKeyRef = useRef(crypto.randomUUID());
+  const sessionKeyRef = useRef(0);
 
   const [plans, setPlans] = useState<PlanResponse[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState("");
@@ -79,11 +85,14 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
   const [formFieldKeys, setFormFieldKeys] = useState<PaymentFieldKey[]>(
     DEFAULT_VISIBLE_PAYMENT_FIELDS,
   );
-  const [advanceCountInput, setAdvanceCountInput] = useState("");
-  const [advancePreview, setAdvancePreview] = useState<AdvancePaymentPreview | null>(null);
-  const [advanceLoading, setAdvanceLoading] = useState(false);
-  const [advanceError, setAdvanceError] = useState<string | null>(null);
-  const [completedIsAdvance, setCompletedIsAdvance] = useState(false);
+  const [customEnabled, setCustomEnabled] = useState(false);
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+  const [customPreview, setCustomPreview] = useState<CustomCoveragePreview | null>(null);
+  const [customPreviewKey, setCustomPreviewKey] = useState<string | null>(null);
+  const [customLoading, setCustomLoading] = useState(false);
+  const [customError, setCustomError] = useState<string | null>(null);
+  const [completedCustom, setCompletedCustom] = useState<CustomCoveragePreview | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -128,12 +137,20 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
     setDiscounts({});
     setSelectedBillIds(new Set());
     setMemberDropdownOpen(false);
-    setAdvanceCountInput("");
-    setAdvancePreview(null);
-    setAdvanceError(null);
-    setCompletedIsAdvance(false);
+    setCustomEnabled(false);
+    setCustomFrom("");
+    setCustomTo("");
+    setCustomPreview(null);
+    setCustomPreviewKey(null);
+    setCustomError(null);
+    setCompletedCustom(null);
     requestKeyRef.current = crypto.randomUUID();
+    sessionKeyRef.current += 1;
   }, [isOpen, initialMemberId]);
+
+  useEffect(() => {
+    sessionKeyRef.current += 1;
+  }, [isOpen, selectedMember?.id, selectedPlanId, customFrom, customTo]);
 
   useEffect(() => {
     if (!isOpen || !initialMemberId) return;
@@ -190,95 +207,151 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
   useEffect(() => {
     if (!selectedMember || !selectedPlanId || !isOpen) {
       setSummary(null);
+      setSummaryLoading(false);
       return;
     }
+    let cancelled = false;
     setSummaryLoading(true);
     setDetailsOpen(false);
     setDiscounts({});
-    setAdvanceCountInput("");
-    setAdvancePreview(null);
-    setAdvanceError(null);
+    setCustomEnabled(false);
+    setCustomPreview(null);
+    setCustomPreviewKey(null);
+    setCustomError(null);
     getPaymentSummary(selectedMember.id, selectedPlanId)
       .then((result) => {
+        if (cancelled) return;
         setSummary(result);
         const unpaid = result.bills.filter((b) => b.remaining_amount > 0);
         const today = new Date().toISOString().split("T")[0];
-        const current = unpaid.find(
+        const collectible =
+          result.billing_timing === "postpaid"
+            ? unpaid.filter((b) => b.period_end <= today)
+            : unpaid;
+        const current = collectible.find(
           (b) =>
             b.status === "CURRENT" ||
             (b.period_start <= today && b.period_end >= today),
         );
 
         let initialSelection: Set<string>;
-        if (current) {
+        if (result.billing_timing === "postpaid") {
+          initialSelection = new Set(collectible.map((b) => b.id));
+          setAmount(
+            String(
+              collectible.reduce((sum, bill) => sum + bill.remaining_amount, 0),
+            )
+          );
+        } else if (current) {
           initialSelection = new Set([current.id]);
           setAmount(String(current.remaining_amount));
         } else {
-          initialSelection = new Set(unpaid.map((b) => b.id));
+          initialSelection = new Set(collectible.map((b) => b.id));
           setAmount(String(result.outstanding));
         }
         setSelectedBillIds(initialSelection);
 
-        if (unpaid.length > 0) {
+        if (collectible.length > 0) {
           setDetailsOpen(true);
         }
       })
-      .catch(() => setSummary(null))
-      .finally(() => setSummaryLoading(false));
+      .catch(() => {
+        if (!cancelled) setSummary(null);
+      })
+      .finally(() => {
+        if (!cancelled) setSummaryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedMember, selectedPlanId, isOpen]);
 
-  // Upcoming periods can only be prepaid once the ledger is fully settled, so
-  // this preview runs for settled members only. The backend is authoritative
-  // for coverage dates and the total.
-  const upcomingEligible = useMemo(
-    () => !!summary && summary.bills.length > 0 && summary.bills.every((b) => b.remaining_amount <= 0),
-    [summary],
-  );
-
-  // A chosen count is only payable once the backend has confirmed the preview
-  // for that exact count, so the amount can never be submitted from a stale
-  // or failed preview.
-  const advanceCount = useMemo(() => {
-    const parsed = parseInt(advanceCountInput, 10);
-    return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
-  }, [advanceCountInput]);
-  const advancePreviewReady = !!advancePreview && advancePreview.period_count === advanceCount;
-  const advanceActive = advanceCount !== null && advancePreviewReady;
-  const advancePending = advanceCount !== null && !advancePreviewReady;
+  const customRequestKey =
+    selectedMember && selectedPlanId && customFrom && customTo
+      ? `${selectedMember.id}|${selectedPlanId}|${customFrom}|${customTo}`
+      : null;
+  const customQuoteValid =
+    !!customPreview &&
+    !!customRequestKey &&
+    customPreviewKey === customRequestKey &&
+    customPreview.member_id === selectedMember?.id &&
+    customPreview.membership_plan_id === selectedPlanId &&
+    customPreview.from_date === customFrom &&
+    customPreview.to_date === customTo;
+  const customPending = customEnabled && customLoading;
+  const customBlocked =
+    customEnabled && (!customQuoteValid || customPreview?.overlaps || !!customError);
 
   useEffect(() => {
-    if (!isOpen || !selectedMember || !upcomingEligible || advanceCount === null) {
-      setAdvancePreview(null);
-      setAdvanceError(null);
-      setAdvanceLoading(false);
+    if (
+      !isOpen ||
+      !selectedMember ||
+      !selectedPlanId ||
+      !customEnabled ||
+      !customFrom ||
+      !customTo
+    ) {
+      setCustomPreview(null);
+      setCustomPreviewKey(null);
+      setCustomError(null);
+      setCustomLoading(false);
       return;
     }
-    const count = advanceCount;
     let cancelled = false;
-    setAdvanceLoading(true);
-    setAdvanceError(null);
+    const requestKey = `${selectedMember.id}|${selectedPlanId}|${customFrom}|${customTo}`;
+    setCustomLoading(true);
+    setCustomError(null);
     const timer = setTimeout(() => {
-      previewAdvancePayment(selectedMember.id, count)
+      previewCustomPayment(selectedMember.id, customFrom, customTo)
         .then((result) => {
           if (cancelled) return;
-          setAdvancePreview(result);
-          setAdvanceError(null);
+          setCustomPreview(result);
+          setCustomPreviewKey(requestKey);
+          setCustomError(result.overlaps ? result.error : null);
         })
         .catch((err) => {
           if (cancelled) return;
-          setAdvancePreview(null);
-          setAdvanceError(err instanceof Error ? err.message : "Could not load upcoming periods");
+          setCustomPreview(null);
+          setCustomPreviewKey(null);
+          setCustomError(
+            err instanceof Error ? err.message : "Could not calculate this coverage window",
+          );
         })
         .finally(() => {
-          if (cancelled) return;
-          setAdvanceLoading(false);
+          if (!cancelled) setCustomLoading(false);
         });
     }, 250);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isOpen, selectedMember, upcomingEligible, advanceCount]);
+  }, [
+    isOpen,
+    selectedMember,
+    selectedPlanId,
+    customEnabled,
+    customFrom,
+    customTo,
+  ]);
+
+  const toggleCustom = (enabled: boolean) => {
+    setCustomEnabled(enabled);
+    if (!enabled) {
+      setCustomPreview(null);
+      setCustomPreviewKey(null);
+      setCustomError(null);
+      setCustomLoading(false);
+      return;
+    }
+    const today = new Date().toISOString().split("T")[0];
+    const nextStart =
+      summary?.coverage_end != null
+        ? addDays(summary.coverage_end, 1)
+        : (summary?.membership_start_date ?? today);
+    const plan = plans.find((item) => item.id === selectedPlanId);
+    setCustomFrom(nextStart);
+    setCustomTo(addDays(nextStart, (plan?.duration_days ?? 30) - 1));
+  };
 
   const filteredMembers = useMemo(() => {
     const query = memberSearch.trim().toLowerCase();
@@ -299,14 +372,22 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
 
   const todayStr = useMemo(() => new Date().toISOString().split("T")[0], []);
 
+  const collectibleBills = useMemo(
+    () =>
+      summary?.billing_timing === "postpaid"
+        ? outstandingBills.filter((bill) => bill.period_end <= todayStr)
+        : outstandingBills,
+    [outstandingBills, summary?.billing_timing, todayStr],
+  );
+
   const selectedBills = useMemo(
-    () => outstandingBills.filter((bill) => selectedBillIds.has(bill.id)),
-    [outstandingBills, selectedBillIds],
+    () => collectibleBills.filter((bill) => selectedBillIds.has(bill.id)),
+    [collectibleBills, selectedBillIds],
   );
 
   const unselectedBills = useMemo(
-    () => outstandingBills.filter((bill) => !selectedBillIds.has(bill.id)),
-    [outstandingBills, selectedBillIds],
+    () => collectibleBills.filter((bill) => !selectedBillIds.has(bill.id)),
+    [collectibleBills, selectedBillIds],
   );
 
   const unselectedDuesTotal = useMemo(
@@ -335,7 +416,8 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
 
 
   const handleDiscountChange = (billId: string, value: string) => {
-    const bill = outstandingBills.find((b) => b.id === billId);
+    if (customEnabled) return;
+    const bill = collectibleBills.find((b) => b.id === billId);
     if (!bill) return;
     const numeric = Math.floor(Number(value.replace(/[^\d]/g, "")) || 0);
     const clamped = Math.min(numeric, Math.max(0, bill.remaining_amount));
@@ -346,7 +428,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
       next[billId] = String(clamped);
     }
     setDiscounts(next);
-    const payable = outstandingBills
+    const payable = collectibleBills
       .filter((b) => selectedBillIds.has(b.id))
       .reduce((sum, b) => {
         const raw = b.id === billId ? next[b.id] : discounts[b.id];
@@ -357,6 +439,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
   };
 
   const toggleBillSelection = (billId: string) => {
+    if (customEnabled) return;
     const next = new Set(selectedBillIds);
     if (next.has(billId)) {
       next.delete(billId);
@@ -365,7 +448,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
     }
     setSelectedBillIds(next);
 
-    const payable = outstandingBills
+    const payable = collectibleBills
       .filter((b) => next.has(b.id))
       .reduce((sum, b) => {
         const raw = discounts[b.id];
@@ -376,9 +459,10 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
   };
 
   const selectAllBills = () => {
-    const next = new Set(outstandingBills.map((b) => b.id));
+    if (customEnabled) return;
+    const next = new Set(collectibleBills.map((b) => b.id));
     setSelectedBillIds(next);
-    const payable = outstandingBills.reduce((sum, b) => {
+    const payable = collectibleBills.reduce((sum, b) => {
       const raw = discounts[b.id];
       const disc = raw ? Math.floor(Number(raw)) || 0 : 0;
       return sum + Math.max(0, b.remaining_amount - disc);
@@ -387,7 +471,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
   };
 
   const isAllSelected =
-    outstandingBills.length > 0 && selectedBillIds.size === outstandingBills.length;
+    collectibleBills.length > 0 && selectedBills.length === collectibleBills.length;
 
   const selectMember = (member: MemberResponse) => {
     setSelectedMember(member);
@@ -398,41 +482,51 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
     setAmount("");
     setDiscounts({});
     setSelectedBillIds(new Set());
-    setAdvanceCountInput("");
-    setAdvancePreview(null);
-    setAdvanceError(null);
+    setCustomEnabled(false);
+    setCustomFrom("");
+    setCustomTo("");
+    setCustomPreview(null);
+    setCustomPreviewKey(null);
+    setCustomError(null);
   };
 
-  const handleAdvanceSubmit = async () => {
-    if (!selectedMember || !advancePreview) return;
+  const handleCustomSubmit = async () => {
+    if (!selectedMember || !selectedPlanId || !customQuoteValid || !customPreview) return;
+    const preview = customPreview;
+    const session = sessionKeyRef.current;
     try {
       setSubmitting(true);
-      const payment = await createAdvancePayment({
+      const payment = await createCustomPayment({
         member_id: selectedMember.id,
-        period_count: advancePreview.period_count,
+        membership_plan_id: selectedPlanId,
+        from_date: preview.from_date,
+        to_date: preview.to_date,
         payment_method: method,
         payment_date: paymentDate,
         payment_month: paymentMonth.trim() || null,
-        note: notes.trim() || null,
+        notes: notes.trim() || null,
+        expected_amount: preview.amount,
         idempotency_key: requestKeyRef.current,
       });
       addToast({
         variant: "success",
-        title: "Upcoming payment recorded",
+        title: "Coverage payment recorded",
         message: `${formatCurrency(payment.amount)} covers ${formatPeriod(
-          advancePreview.coverage_start,
-          advancePreview.coverage_end,
+          preview.from_date,
+          preview.to_date,
         )}.`,
       });
       onPaymentRecorded();
-      setCompletedIsAdvance(true);
-      setCompletedPaymentId(payment.id);
+      if (session === sessionKeyRef.current) {
+        setCompletedCustom(preview);
+        setCompletedPaymentId(payment.id);
+      }
       requestKeyRef.current = crypto.randomUUID();
     } catch (error) {
       addToast({
         variant: "error",
-        title: "Upcoming payment failed",
-        message: error instanceof Error ? error.message : "Could not record upcoming payment",
+        title: "Coverage payment failed",
+        message: error instanceof Error ? error.message : "Could not record coverage payment",
       });
     } finally {
       setSubmitting(false);
@@ -448,19 +542,27 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
       addToast({ variant: "warning", title: "Select a plan" });
       return;
     }
-    if (advancePending) {
-      addToast({
-        variant: "warning",
-        title: advanceError ? "Upcoming periods unavailable" : "Confirming upcoming periods",
-        message: advanceError ?? "Please wait for the amount to load.",
-      });
+    if (customEnabled) {
+      if (customPending) {
+        addToast({
+          variant: "warning",
+          title: customError ? "Coverage window unavailable" : "Calculating coverage",
+          message: customError ?? "Please wait for the amount to load.",
+        });
+        return;
+      }
+      if (customBlocked || !customQuoteValid || !customPreview) {
+        addToast({
+          variant: "warning",
+          title: "Coverage window unavailable",
+          message: customError ?? "Adjust the dates to a free window.",
+        });
+        return;
+      }
+      await handleCustomSubmit();
       return;
     }
-    if (advanceActive) {
-      await handleAdvanceSubmit();
-      return;
-    }
-    if (selectedBillIds.size === 0) {
+    if (selectedBills.length === 0) {
       addToast({ variant: "warning", title: "Please select at least one billing period to pay" });
       return;
     }
@@ -469,7 +571,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
       addToast({ variant: "warning", title: "Enter a valid amount" });
       return;
     }
-    const discountEntries = outstandingBills
+    const discountEntries = collectibleBills
       .filter((bill) => selectedBillIds.has(bill.id))
       .flatMap((bill) => {
         const raw = discounts[bill.id];
@@ -495,7 +597,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
         notes: notes.trim() || null,
         idempotency_key: requestKeyRef.current,
         discounts: discountEntries,
-        bill_ids: Array.from(selectedBillIds),
+        bill_ids: selectedBills.map((bill) => bill.id),
       });
       addToast({
         variant: "success",
@@ -534,12 +636,18 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
               <Button variant="secondary" onClick={onClose}>
                 Cancel
               </Button>
-              <Button loading={submitting} disabled={advancePending} onClick={handleSubmit}>
-                {advanceActive && advancePreview
-                  ? `Pay Upcoming ${formatCurrency(advancePreview.future_total)}`
-                  : advancePending
-                    ? "Pay Upcoming"
-                    : "Record Payment"}
+              <Button
+                loading={submitting}
+                disabled={customEnabled && (customPending || customBlocked)}
+                onClick={handleSubmit}
+              >
+                {customEnabled
+                  ? customPending
+                    ? "Calculating..."
+                    : customQuoteValid
+                      ? `Pay ${formatCurrency(customPreview!.amount)}`
+                      : "Pay Coverage"
+                  : "Record Payment"}
               </Button>
             </>
           )
@@ -548,13 +656,14 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
         {completedPaymentId ? (
           <div className="py-8 text-center">
             <div className="mb-2 text-lg font-semibold text-green-600">
-              {completedIsAdvance ? "Upcoming Payment Recorded Successfully" : "Payment Recorded Successfully"}
+              {completedCustom
+                ? "Coverage Payment Recorded Successfully"
+                : "Payment Recorded Successfully"}
             </div>
-            {completedIsAdvance && advancePreview && (
+            {completedCustom && (
               <p className="mb-1 text-sm text-text-primary">
-                {formatPeriod(advancePreview.coverage_start, advancePreview.coverage_end)} •{" "}
-                {advancePreview.period_count}{" "}
-                {advancePreview.period_count === 1 ? "period" : "periods"} covered
+                {formatPeriod(completedCustom.from_date, completedCustom.to_date)} •{" "}
+                {completedCustom.days} {completedCustom.days === 1 ? "day" : "days"} covered
               </p>
             )}
             <p className="text-sm text-text-muted">The receipt is ready to view or print.</p>
@@ -714,8 +823,12 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                         {formatCurrency(summary.outstanding)}
                       </div>
                       <div className="text-xs text-text-muted">
-                        {selectedBillIds.size} of {outstandingBills.length} selected to pay
-                        {unselectedDuesTotal > 0 && ` • ${formatCurrency(unselectedDuesTotal)} unpaid`}
+                        {customEnabled
+                          ? "Custom coverage does not settle existing bills"
+                          : `${selectedBills.length} of ${collectibleBills.length} selected to pay`}
+                        {!customEnabled &&
+                          unselectedDuesTotal > 0 &&
+                          ` • ${formatCurrency(unselectedDuesTotal)} unpaid`}
                       </div>
                     </div>
                     <button
@@ -733,7 +846,15 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                   <div className="border-t border-slate-300 dark:border-slate-700 bg-surface">
                     {outstandingBills.length ? (
                       <div className="p-3 space-y-2.5">
-
+                        {customEnabled && (
+                          <div className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/90 p-2.5 text-xs text-blue-800 dark:border-blue-800/40 dark:bg-blue-950/20 dark:text-blue-300">
+                            <Info size={15} className="shrink-0 text-blue-600 dark:text-blue-400" />
+                            <span>
+                              Existing unpaid periods are shown for reference only. This custom
+                              coverage payment does not settle them.
+                            </span>
+                          </div>
+                        )}
 
                         <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700">
                           <table className="w-full text-left text-sm border-collapse">
@@ -746,11 +867,12 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                                   <input
                                     type="checkbox"
                                     checked={isAllSelected}
+                                    disabled={customEnabled || collectibleBills.length === 0}
                                     ref={(el) => {
                                       if (el) {
                                         el.indeterminate =
-                                          selectedBillIds.size > 0 &&
-                                          selectedBillIds.size < outstandingBills.length;
+                                          selectedBills.length > 0 &&
+                                          selectedBills.length < collectibleBills.length;
                                       }
                                     }}
                                     onChange={() => {
@@ -796,7 +918,11 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                             </thead>
                             <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
                               {outstandingBills.map((bill) => {
-                                const isSelected = selectedBillIds.has(bill.id);
+                                const isCollectible =
+                                  summary?.billing_timing !== "postpaid" ||
+                                  bill.period_end <= todayStr;
+                                const isSelected =
+                                  isCollectible && selectedBillIds.has(bill.id);
                                 const discountValue = discounts[bill.id];
                                 const discountNumber = discountValue
                                   ? Math.floor(Number(discountValue)) || 0
@@ -806,19 +932,26 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                                   discountNumber === bill.remaining_amount &&
                                   bill.remaining_amount > 0;
                                 const isCurrent =
-                                  bill.status === "CURRENT" ||
-                                  (bill.period_start <= todayStr && bill.period_end >= todayStr);
+                                  bill.status === "CURRENT" &&
+                                  (summary?.billing_timing !== "postpaid" ||
+                                    bill.period_end > todayStr);
 
                                 return (
                                   <tr
                                     key={bill.id}
-                                    onClick={() => toggleBillSelection(bill.id)}
-                                    className={`cursor-pointer transition-colors ${
-                                      !isSelected
-                                        ? "bg-slate-50/60 dark:bg-slate-900/30 opacity-60 hover:opacity-100"
-                                        : isWaived
-                                          ? "bg-green-50/50 dark:bg-green-950/20"
-                                          : "hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                                    onClick={() => {
+                                      if (isCollectible && !customEnabled) {
+                                        toggleBillSelection(bill.id);
+                                      }
+                                    }}
+                                    className={`transition-colors ${
+                                      !isCollectible || customEnabled
+                                        ? "cursor-default bg-slate-50/60 opacity-60 dark:bg-slate-900/30"
+                                        : !isSelected
+                                          ? "cursor-pointer bg-slate-50/60 opacity-60 hover:opacity-100 dark:bg-slate-900/30"
+                                          : isWaived
+                                            ? "cursor-pointer bg-green-50/50 dark:bg-green-950/20"
+                                            : "cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
                                     }`}
                                   >
                                     <td
@@ -828,6 +961,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                                       <input
                                         type="checkbox"
                                         checked={isSelected}
+                                        disabled={!isCollectible || customEnabled}
                                         onChange={() => toggleBillSelection(bill.id)}
                                         className="h-4 w-4 rounded border-slate-300 text-primary focus:ring-primary"
                                       />
@@ -873,7 +1007,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                                           min={0}
                                           max={bill.remaining_amount}
                                           value={discountValue ?? ""}
-                                          disabled={!isSelected}
+                                          disabled={!isSelected || customEnabled}
                                           onChange={(event) =>
                                             handleDiscountChange(bill.id, event.target.value)
                                           }
@@ -889,7 +1023,15 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                                       </div>
                                     </td>
                                     <td className="px-4 py-2 text-right font-semibold whitespace-nowrap">
-                                      {isSelected ? (
+                                      {customEnabled ? (
+                                        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                          Reference only
+                                        </span>
+                                      ) : !isCollectible ? (
+                                        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                          Not due yet
+                                        </span>
+                                      ) : isSelected ? (
                                         <span
                                           className={
                                             dueAfter === 0
@@ -915,8 +1057,8 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                                   colSpan={3}
                                   className="px-4 py-2.5 text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-700"
                                 >
-                                  Selected Total ({selectedBillIds.size} of {outstandingBills.length}{" "}
-                                  {outstandingBills.length === 1 ? "period" : "periods"})
+                                  Selected Total ({selectedBills.length} of {collectibleBills.length}{" "}
+                                  {collectibleBills.length === 1 ? "period" : "periods"})
                                 </td>
                                 <td className="px-4 py-2.5 text-right text-text-primary whitespace-nowrap border-r border-slate-200 dark:border-slate-700">
                                   {formatCurrency(
@@ -955,9 +1097,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                       </div>
                     ) : (
                       <div className="py-2.5 text-center text-xs text-text-muted">
-                        {upcomingEligible
-                          ? "No unpaid periods. This member is clear through the current period."
-                          : "No unpaid periods."}
+                        No unpaid periods.
                       </div>
                     )}
                   </div>
@@ -965,117 +1105,116 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
               </div>
             )}
 
-            {summary && selectedMember && upcomingEligible && (
+            {summary && selectedMember && selectedPlanId && (
               <div className="space-y-2.5 rounded-xl border border-slate-300 bg-secondary-bg p-3 px-4 dark:border-slate-700">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-medium text-text-primary">Pay Upcoming Periods</span>
+                  <label className="flex items-center gap-2 text-sm font-medium text-text-primary">
+                    <input
+                      type="checkbox"
+                      checked={customEnabled}
+                      onChange={(event) => toggleCustom(event.target.checked)}
+                      className="h-4 w-4 rounded border-border text-primary focus:ring-primary"
+                    />
+                    Pay for a custom coverage window
+                  </label>
                   <span className="text-xs text-text-muted">
-                    Paid Through:{" "}
+                    Days since last payment:{" "}
                     <span className="font-medium text-text-primary">
-                      {advancePreview?.paid_through
-                        ? formatDate(advancePreview.paid_through)
-                        : summary.membership_expiry_date
-                          ? formatDate(summary.membership_expiry_date)
-                          : "—"}
+                      {summary.days_since_last_payment ?? "—"}
                     </span>
+                    {" • "}Days left:{" "}
+                    <span className="font-medium text-text-primary">{summary.days_left ?? "—"}</span>
                   </span>
                 </div>
 
-                <p className="text-xs text-text-muted">
-                  All current dues are clear. Choose how many upcoming{" "}
-                  {selectedPlan && planCadence(selectedPlan).replace("per ", "")} periods to pay in
-                  advance.
-                </p>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {QUICK_PERIOD_OPTIONS.map((option) => (
-                    <button
-                      key={option}
-                      type="button"
-                      onClick={() => setAdvanceCountInput(String(option))}
-                      className={`rounded-md border px-3 py-1.5 text-sm font-medium transition-colors ${
-                        advanceCount === option
-                          ? "border-primary bg-primary text-white"
-                          : "border-border bg-surface text-text-primary hover:bg-border"
-                      }`}
-                    >
-                      {option} {option === 1 ? "Period" : "Periods"}
-                    </button>
-                  ))}
-                  <label htmlFor="advance_period_count" className="sr-only">
-                    Upcoming periods
-                  </label>
-                  <input
-                    id="advance_period_count"
-                    name="advance_period_count"
-                    type="number"
-                    min={1}
-                    placeholder="Custom"
-                    value={advanceCountInput}
-                    onChange={(event) => setAdvanceCountInput(event.target.value)}
-                    className="w-24 rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-primary focus:ring-1 focus:ring-primary"
-                  />
-                  {advanceCount !== null && (
-                    <button
-                      type="button"
-                      onClick={() => setAdvanceCountInput("")}
-                      className="text-xs font-medium text-text-muted hover:text-text-primary"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-
-                {advanceError && (
-                  <div className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">
-                    {advanceError}
-                  </div>
-                )}
-
-                {advanceLoading && (
-                  <div className="text-xs text-text-muted">Loading upcoming periods...</div>
-                )}
-
-                {advancePreview && advanceCount !== null && !advanceLoading && (
-                  <div className="space-y-1 rounded-lg bg-surface p-2.5 text-xs">
-                    <div className="flex justify-between">
-                      <span className="text-text-muted">New Coverage:</span>
-                      <span className="font-medium text-text-primary">
-                        {formatPeriod(advancePreview.coverage_start, advancePreview.coverage_end)}
-                      </span>
+                {customEnabled ? (
+                  <>
+                    <p className="text-xs text-text-muted">
+                      Pay any number of days, prorated from the plan fee. The window cannot overlap
+                      an existing bill.
+                    </p>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="flex flex-col gap-1.5">
+                        <label htmlFor="custom_from" className="text-xs font-medium text-text-muted">
+                          From
+                        </label>
+                        <input
+                          id="custom_from"
+                          name="custom_from"
+                          type="date"
+                          value={customFrom}
+                          onChange={(event) => setCustomFrom(event.target.value)}
+                          className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm text-text-primary focus:border-primary focus:ring-1 focus:ring-primary"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <label htmlFor="custom_to" className="text-xs font-medium text-text-muted">
+                          To
+                        </label>
+                        <input
+                          id="custom_to"
+                          name="custom_to"
+                          type="date"
+                          value={customTo}
+                          onChange={(event) => setCustomTo(event.target.value)}
+                          className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm text-text-primary focus:border-primary focus:ring-1 focus:ring-primary"
+                        />
+                      </div>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-text-muted">Fee:</span>
-                      <span className="text-text-primary">
-                        {advancePreview.period_count} × {formatCurrency(advancePreview.fee)} ={" "}
-                        {formatCurrency(advancePreview.future_total)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between border-t border-border pt-1.5 font-semibold">
-                      <span className="text-text-muted">Total:</span>
-                      <span className="text-primary">{formatCurrency(advancePreview.future_total)}</span>
-                    </div>
-                  </div>
+
+                    {customError && (
+                      <div className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">
+                        {customError}
+                      </div>
+                    )}
+
+                    {customLoading && (
+                      <div className="text-xs text-text-muted">Calculating coverage...</div>
+                    )}
+
+                    {customQuoteValid && !customLoading && !customError && (
+                      <div className="space-y-1 rounded-lg bg-surface p-2.5 text-xs">
+                        <div className="flex justify-between">
+                          <span className="text-text-muted">Coverage:</span>
+                          <span className="font-medium text-text-primary">
+                            {formatPeriod(customPreview.from_date, customPreview.to_date)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-text-muted">Days:</span>
+                          <span className="text-text-primary">
+                            {customPreview.days} of {customPreview.billing_cycle_days}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-text-muted">Prorated fee:</span>
+                          <span className="text-text-primary">
+                            {formatCurrency(customPreview.agreed_fee)} × {customPreview.days}/
+                            {customPreview.billing_cycle_days}
+                          </span>
+                        </div>
+                        <div className="flex justify-between border-t border-border pt-1.5 font-semibold">
+                          <span className="text-text-muted">Total:</span>
+                          <span className="text-primary">{formatCurrency(customPreview.amount)}</span>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-xs text-text-muted">
+                    Leave unchecked to settle outstanding bills. Check to pay ahead for a custom
+                    period.
+                  </p>
                 )}
               </div>
             )}
 
-            {summary && selectedMember && !upcomingEligible && outstandingBills.length > 0 && (
-              <p className="text-xs text-text-muted">
-                Upcoming periods unlock after all current dues are cleared.
-              </p>
-            )}
-
             <PaymentFormFields
               visibleFields={visibleFields}
-              amount={
-                advanceCount !== null && advancePreview
-                  ? String(advancePreview.future_total)
-                  : amount
-              }
+              amount={customEnabled ? (customQuoteValid ? String(customPreview!.amount) : "") : amount}
               onAmountChange={setAmount}
-              amountMax={advanceCount !== null && advancePreview ? advancePreview.future_total : undefined}
-              readOnlyAmount={advanceCount !== null}
+              amountMax={customEnabled && customQuoteValid ? customPreview!.amount : undefined}
+              readOnlyAmount={customEnabled}
               method={method}
               onMethodChange={setMethod}
               paymentDate={paymentDate}

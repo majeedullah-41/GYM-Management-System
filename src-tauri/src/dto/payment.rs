@@ -80,6 +80,12 @@ pub struct PaymentSummary {
     pub membership_expiry_date: Option<String>,
     pub previous_dues: i64,
     pub current_month_fee: i64,
+    pub paid_through: Option<String>,
+    pub coverage_end: Option<String>,
+    pub last_payment_date: Option<String>,
+    pub days_since_last_payment: Option<i64>,
+    pub days_left: Option<i64>,
+    pub billing_timing: String,
     pub bills: Vec<MonthlyBillResponse>,
 }
 

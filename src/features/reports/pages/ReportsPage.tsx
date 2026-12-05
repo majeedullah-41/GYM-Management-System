@@ -27,6 +27,7 @@ import { useToast } from "../../../components/feedback/ToastProvider";
 import { formatCurrency, formatDate } from "../../../lib/utils/format";
 import { renderReportPdf } from "../../../lib/pdf";
 import { usePrivacy, HideToggleButton, maskValue } from "../../../context/PrivacyContext";
+import { useGym } from "../../../context/GymContext";
 import { WhatsAppIcon } from "../../../components/whatsapp/WhatsAppIcon";
 import {
   WhatsAppPreviewModal,
@@ -161,6 +162,7 @@ function StatCard({
 export function ReportsPage() {
   const { hidden } = usePrivacy();
   const { addToast } = useToast();
+  const { gymName } = useGym();
   const requestIdRef = useRef(0);
   const [activeTab, setActiveTab] = useState<ReportTab>("all");
   const [datePreset, setDatePreset] = useState<DatePreset>("this_month");
@@ -267,6 +269,8 @@ export function ReportsPage() {
         membership_status: result.membership_status,
         inventory: result.inventory,
         supplier: result.supplier,
+        activeTab,
+        gymName: gymName || undefined,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
       });
@@ -353,10 +357,11 @@ export function ReportsPage() {
       rawPhone: sup.phone,
       variables: {
         supplier_name: sup.name,
-        company: sup.company || "",
+        company: sup.company || sup.name,
         total_purchased: formatCurrency(sup.total_purchased),
         total_paid: formatCurrency(sup.total_paid),
         due_amount: formatCurrency(sup.total_due),
+        gym_name: gymName || "Gym",
       },
     });
   };

@@ -1,6 +1,7 @@
 pub mod advance_payments;
 pub mod auth;
 pub mod billing;
+pub mod custom_payments;
 pub mod dashboard;
 pub mod db;
 pub mod expenses;

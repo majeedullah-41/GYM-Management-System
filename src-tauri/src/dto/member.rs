@@ -56,6 +56,7 @@ pub struct MemberResponse {
     pub membership_status: Option<String>,
     pub monthly_fee: Option<i64>,
     pub outstanding_balance: i64,
+    pub days_since_last_payment: Option<i64>,
     pub is_paid: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -85,6 +86,7 @@ impl MemberResponse {
             membership_status: membership.status,
             monthly_fee: membership.monthly_fee,
             outstanding_balance: membership.outstanding_balance,
+            days_since_last_payment: membership.days_since_last_payment,
             is_paid: membership.outstanding_balance <= 0,
             created_at: member.created_at,
             updated_at: member.updated_at,
@@ -100,4 +102,5 @@ pub struct MembershipInfo {
     pub status: Option<String>,
     pub monthly_fee: Option<i64>,
     pub outstanding_balance: i64,
+    pub days_since_last_payment: Option<i64>,
 }

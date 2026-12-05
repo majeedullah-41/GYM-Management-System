@@ -66,9 +66,9 @@ pub fn insert_bill(conn: &Connection, bill: &MonthlyBill) -> Result<bool, AppErr
     let changed = conn.execute(
         "INSERT INTO monthly_membership_bills (id, membership_id, member_id, membership_plan_id, \
          billing_period, period_start, period_end, due_date, expected_amount, paid_amount, \
-         discount_amount, status, created_at, updated_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) \
-         ON CONFLICT(membership_id, billing_period) DO NOTHING",
+         discount_amount, status, coverage_kind, created_at, updated_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
+         ON CONFLICT(membership_id, period_start, period_end) DO NOTHING",
         params![
             bill.id,
             bill.membership_id,
@@ -82,6 +82,7 @@ pub fn insert_bill(conn: &Connection, bill: &MonthlyBill) -> Result<bool, AppErr
             bill.paid_amount,
             bill.discount_amount,
             bill.status,
+            bill.coverage_kind,
             bill.created_at,
             bill.updated_at
         ],
@@ -125,9 +126,9 @@ pub fn normalize_initial_cycle(
 pub fn list_member_bills(conn: &Connection, member_id: &str) -> Result<Vec<MonthlyBill>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT id, membership_id, member_id, membership_plan_id, billing_period, period_start, \
-         period_end, due_date, expected_amount, paid_amount, discount_amount, status, created_at, \
-         updated_at FROM monthly_membership_bills WHERE member_id=?1 ORDER BY period_start ASC, \
-         created_at ASC")?;
+         period_end, due_date, expected_amount, paid_amount, discount_amount, status, \
+         coverage_kind, created_at, updated_at FROM monthly_membership_bills WHERE member_id=?1 \
+         ORDER BY period_start ASC, created_at ASC")?;
     let rows = stmt
         .query_map(params![member_id], row_to_bill)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -140,14 +141,72 @@ pub fn list_outstanding_bills(
 ) -> Result<Vec<MonthlyBill>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT id, membership_id, member_id, membership_plan_id, billing_period, period_start, \
-         period_end, due_date, expected_amount, paid_amount, discount_amount, status, created_at, \
-         updated_at FROM monthly_membership_bills WHERE member_id=?1 AND \
+         period_end, due_date, expected_amount, paid_amount, discount_amount, status, \
+         coverage_kind, created_at, updated_at FROM monthly_membership_bills WHERE member_id=?1 AND \
          expected_amount - paid_amount - discount_amount > 0 ORDER BY period_start ASC, created_at ASC",
     )?;
     let rows = stmt
         .query_map(params![member_id], row_to_bill)?
         .collect::<Result<Vec<_>, _>>()?;
+    let postpaid = crate::repositories::settings_repository::get_billing_settings(conn).timing
+        == "postpaid";
+    if postpaid {
+        let today = crate::utils::dates::today_iso();
+        return Ok(rows
+            .into_iter()
+            .filter(|bill| bill.period_end.as_str() <= today.as_str())
+            .collect());
+    }
     Ok(rows)
+}
+
+/// True when `[start, end]` intersects any existing bill of the membership.
+pub fn bill_overlaps_range(
+    conn: &Connection,
+    membership_id: &str,
+    start: &str,
+    end: &str,
+) -> Result<bool, AppError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM monthly_membership_bills \
+         WHERE membership_id=?1 AND NOT (period_end < ?2 OR period_start > ?3)",
+        params![membership_id, start, end],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// The last day covered by any recorded bill for the membership.
+pub fn latest_bill_end(
+    conn: &Connection,
+    membership_id: &str,
+) -> Result<Option<String>, AppError> {
+    conn.query_row(
+        "SELECT MAX(period_end) FROM monthly_membership_bills WHERE membership_id=?1",
+        params![membership_id],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// The earliest bill that intersects `[start, end]`, as `(period_start, period_end)`.
+pub fn first_overlapping_bill(
+    conn: &Connection,
+    membership_id: &str,
+    start: &str,
+    end: &str,
+) -> Result<Option<(String, String)>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT period_start, period_end FROM monthly_membership_bills \
+         WHERE membership_id=?1 AND NOT (period_end < ?2 OR period_start > ?3) \
+         ORDER BY period_start ASC, period_end ASC LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![membership_id, start, end])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some((row.get(0)?, row.get(1)?)))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn set_bill_paid(
@@ -211,8 +270,8 @@ pub fn update_open_bill_expected(
 pub fn get_bill(conn: &Connection, bill_id: &str) -> Result<Option<MonthlyBill>, AppError> {
     conn.query_row(
         "SELECT id, membership_id, member_id, membership_plan_id, billing_period, period_start, \
-         period_end, due_date, expected_amount, paid_amount, discount_amount, status, created_at, \
-         updated_at FROM monthly_membership_bills WHERE id=?1",
+         period_end, due_date, expected_amount, paid_amount, discount_amount, status, \
+         coverage_kind, created_at, updated_at FROM monthly_membership_bills WHERE id=?1",
         params![bill_id],
         row_to_bill,
     ).optional().map_err(Into::into)
@@ -249,7 +308,9 @@ pub fn list_payment_discounts(
         "SELECT monthly_bill_id, amount FROM payment_discounts WHERE payment_id=?1",
     )?;
     let rows = stmt
-        .query_map(params![payment_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![payment_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -323,6 +384,20 @@ pub fn list_payment_bill_allocations(
 }
 
 pub fn total_outstanding(conn: &Connection) -> Result<i64, AppError> {
+    let postpaid =
+        crate::repositories::settings_repository::get_billing_settings(conn).timing == "postpaid";
+    if postpaid {
+        let today = crate::utils::dates::today_iso();
+        // Effective due date depends on the current timing, not the timing that
+        // was active when the row was created. Postpaid bills are due at the
+        // end of their coverage period.
+        return Ok(conn.query_row(
+            "SELECT COALESCE(SUM(expected_amount-paid_amount-discount_amount),0) \
+             FROM monthly_membership_bills WHERE period_end <= ?1",
+            params![today],
+            |r| r.get(0),
+        )?);
+    }
     Ok(conn.query_row(
         "SELECT COALESCE(SUM(expected_amount-paid_amount-discount_amount),0) \
          FROM monthly_membership_bills",
@@ -362,7 +437,8 @@ fn row_to_bill(row: &rusqlite::Row<'_>) -> Result<MonthlyBill, rusqlite::Error> 
         paid_amount: row.get(9)?,
         discount_amount: row.get(10)?,
         status: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        coverage_kind: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }

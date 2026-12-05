@@ -2,6 +2,7 @@ pub mod advance_payment_service;
 pub mod auth_service;
 pub mod backup_service;
 pub mod billing_service;
+pub mod custom_payment_service;
 pub mod dashboard_service;
 pub mod expense_service;
 pub mod member_service;

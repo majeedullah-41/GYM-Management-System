@@ -54,6 +54,7 @@ function member(overrides: Partial<MemberResponse> = {}): MemberResponse {
     membership_status: "active",
     monthly_fee: 2000,
     outstanding_balance: 0,
+    days_since_last_payment: null,
     is_paid: true,
     created_at: "2026-06-25T10:00:00Z",
     updated_at: "2026-06-25T10:00:00Z",
@@ -116,5 +117,11 @@ describe("MembersPage balance", () => {
     const outstanding = within(statCard("Outstanding"));
     expect(outstanding.getByText("Rs. 1,000")).toBeInTheDocument();
     expect(outstanding.queryByText("Rs. -3,000")).not.toBeInTheDocument();
+  });
+
+  it("shows days since the last payment", async () => {
+    renderPage([member({ days_since_last_payment: 12 })]);
+    expect(await screen.findByText("Ahmad Khan")).toBeInTheDocument();
+    expect(screen.getByText("12 days")).toBeInTheDocument();
   });
 });

@@ -30,6 +30,7 @@ pub struct MonthlyBill {
     pub paid_amount: i64,
     pub discount_amount: i64,
     pub status: String,
+    pub coverage_kind: String,
     pub created_at: String,
     pub updated_at: String,
 }

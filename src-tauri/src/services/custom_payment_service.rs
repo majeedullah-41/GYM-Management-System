@@ -1,0 +1,566 @@
+use chrono::{Duration, NaiveDate};
+use rusqlite::Connection;
+
+use crate::dto::custom_payment::{CreateCustomPaymentRequest, CustomCoveragePreview};
+use crate::dto::payment::PaymentResponse;
+use crate::errors::AppError;
+use crate::models::{Membership, MonthlyBill, Payment, Receipt};
+use crate::repositories::{
+    billing_repository, member_repository, membership_plan_repository, payment_repository,
+    receipt_repository,
+};
+use crate::services::{billing_service, payment_service};
+use crate::utils::constants::{is_valid_payment_method, PAYMENT_METHODS};
+use crate::utils::dates::{now_iso8601, today_iso};
+
+fn parse_date(value: &str) -> Result<NaiveDate, AppError> {
+    NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+        .map_err(|_| AppError::ValidationError("Invalid date format. Use YYYY-MM-DD".into()))
+}
+
+fn resolve_payment_date(value: Option<&str>) -> Result<String, AppError> {
+    let raw = value.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(today_iso());
+    }
+    Ok(parse_date(raw)?.format("%Y-%m-%d").to_string())
+}
+
+/// Day-prorated fee for an inclusive coverage window.
+pub fn prorated_amount(agreed_fee: i64, cycle_days: i64, days: i64) -> i64 {
+    billing_service::prorated_amount(agreed_fee, cycle_days, days)
+}
+
+fn load_membership(conn: &Connection, member_id: &str) -> Result<Membership, AppError> {
+    let member = member_repository::get_operational_by_id(conn, member_id)?
+        .ok_or_else(|| AppError::NotFoundError(format!("Member '{member_id}' not found")))?;
+    if member.is_archived {
+        return Err(AppError::ValidationError(
+            "Cannot record a payment for an archived member".into(),
+        ));
+    }
+    billing_repository::get_open_membership(conn, member_id)?.ok_or_else(|| {
+        AppError::ValidationError("Member has no active membership to extend".into())
+    })
+}
+
+/// First uncovered day for the membership: the day after the latest recorded
+/// bill, or the billing start date when nothing has been billed yet.
+fn next_start_date(conn: &Connection, membership: &Membership) -> Result<String, AppError> {
+    match billing_repository::latest_bill_end(conn, &membership.id)? {
+        Some(end) => Ok((parse_date(&end)? + Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string()),
+        None => Ok(membership.billing_start_date.clone()),
+    }
+}
+
+fn window_days(from: NaiveDate, to: NaiveDate) -> Result<i64, AppError> {
+    if to < from {
+        return Err(AppError::ValidationError(
+            "The 'to' date cannot be before the 'from' date".into(),
+        ));
+    }
+    Ok((to - from).num_days() + 1)
+}
+
+fn ensure_within_billing_start(membership: &Membership, from: NaiveDate) -> Result<(), AppError> {
+    let billing_start = parse_date(&membership.billing_start_date)?;
+    if from < billing_start {
+        return Err(AppError::ValidationError(format!(
+            "Coverage cannot start before the membership billing start date ({}).",
+            membership.billing_start_date
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_optional(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn same_optional(left: Option<&str>, right: Option<&str>) -> bool {
+    normalize_optional(left) == normalize_optional(right)
+}
+
+pub fn preview(
+    conn: &Connection,
+    member_id: &str,
+    from_date: &str,
+    to_date: &str,
+) -> Result<CustomCoveragePreview, AppError> {
+    billing_service::ensure_monthly_billing_generated(conn, member_id)?;
+    let membership = load_membership(conn, member_id)?;
+    let from = parse_date(from_date)?;
+    ensure_within_billing_start(&membership, from)?;
+    let plan = membership_plan_repository::get_by_id(conn, &membership.membership_plan_id)?
+        .ok_or_else(|| {
+            AppError::NotFoundError(format!(
+                "Membership plan '{}' not found",
+                membership.membership_plan_id
+            ))
+        })?;
+    if !plan.is_active {
+        return Err(AppError::ValidationError(
+            "Cannot calculate a payment for an inactive plan".into(),
+        ));
+    }
+
+    let to = parse_date(to_date)?;
+    let days = window_days(from, to)?;
+    let from_str = from.format("%Y-%m-%d").to_string();
+    let to_str = to.format("%Y-%m-%d").to_string();
+    let cycle_days = i64::from(membership.billing_cycle_days);
+    let amount = prorated_amount(membership.agreed_fee, cycle_days, days);
+    let next_start = next_start_date(conn, &membership)?;
+    let overlaps =
+        billing_repository::bill_overlaps_range(conn, &membership.id, &from_str, &to_str)?;
+
+    Ok(CustomCoveragePreview {
+        member_id: member_id.to_string(),
+        membership_plan_id: membership.membership_plan_id.clone(),
+        plan_name: plan.name,
+        agreed_fee: membership.agreed_fee,
+        billing_cycle_days: cycle_days,
+        from_date: from_str,
+        to_date: to_str,
+        days,
+        amount,
+        next_start_date: next_start.clone(),
+        overlaps,
+        error: overlaps.then(|| {
+            format!("This window overlaps existing coverage. Start on or after {next_start}.")
+        }),
+    })
+}
+
+pub fn create(
+    conn: &Connection,
+    request: CreateCustomPaymentRequest,
+) -> Result<PaymentResponse, AppError> {
+    if !is_valid_payment_method(&request.payment_method) {
+        return Err(AppError::ValidationError(format!(
+            "Invalid payment method '{}'. Must be one of: {}",
+            request.payment_method,
+            PAYMENT_METHODS.join(", ")
+        )));
+    }
+    let from = parse_date(&request.from_date)?;
+    let to = parse_date(&request.to_date)?;
+    let days = window_days(from, to)?;
+    let from_str = from.format("%Y-%m-%d").to_string();
+    let to_str = to.format("%Y-%m-%d").to_string();
+    let payment_date = resolve_payment_date(request.payment_date.as_deref())?;
+    let payment_month = normalize_optional(request.payment_month.as_deref());
+    let notes = normalize_optional(request.notes.as_deref());
+
+    if let Some(ref key) = request.idempotency_key {
+        if key.trim().is_empty() {
+            return Err(AppError::ValidationError(
+                "Invalid payment request key".into(),
+            ));
+        }
+        if let Some(existing) = payment_repository::get_by_idempotency_key(conn, key)? {
+            let same_request = existing.member_id == request.member_id
+                && existing.membership_plan_id == request.membership_plan_id
+                && existing.membership_start_date == from_str
+                && existing.membership_expiry_date == to_str
+                && existing.payment_method == request.payment_method
+                && existing.payment_date == payment_date
+                && same_optional(existing.payment_month.as_deref(), payment_month.as_deref())
+                && same_optional(existing.notes.as_deref(), notes.as_deref())
+                && request
+                    .expected_amount
+                    .map_or(true, |expected| expected == existing.amount);
+            if !same_request {
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
+            return payment_service::resolve_single(conn, existing);
+        }
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    billing_service::ensure_monthly_billing_generated(&tx, &request.member_id)?;
+    let membership = load_membership(&tx, &request.member_id)?;
+    ensure_within_billing_start(&membership, from)?;
+    if membership.membership_plan_id != request.membership_plan_id {
+        return Err(AppError::ValidationError(
+            "Selected plan does not match the member's active membership".into(),
+        ));
+    }
+    let plan = membership_plan_repository::get_by_id(&tx, &membership.membership_plan_id)?
+        .ok_or_else(|| {
+            AppError::NotFoundError(format!(
+                "Membership plan '{}' not found",
+                membership.membership_plan_id
+            ))
+        })?;
+    if !plan.is_active {
+        return Err(AppError::ValidationError(
+            "Cannot record a payment for an inactive plan".into(),
+        ));
+    }
+
+    if billing_repository::bill_overlaps_range(&tx, &membership.id, &from_str, &to_str)? {
+        let next = next_start_date(&tx, &membership)?;
+        return Err(AppError::ConflictError(format!(
+            "Coverage {from_str} to {to_str} overlaps an existing period. Choose a start on or after {next}."
+        )));
+    }
+
+    let cycle_days = i64::from(membership.billing_cycle_days);
+    let amount = prorated_amount(membership.agreed_fee, cycle_days, days);
+    if let Some(expected) = request.expected_amount {
+        if expected != amount {
+            return Err(AppError::ConflictError(
+                "The plan fee changed after the quote was calculated. Refresh the coverage preview and try again."
+                    .into(),
+            ));
+        }
+    }
+    let now = now_iso8601();
+    let today = today_iso();
+    let postpaid = billing_service::is_postpaid(&tx);
+    let status = if amount == 0 {
+        "PAID"
+    } else if to_str.as_str() < today.as_str() {
+        "DUE"
+    } else {
+        "CURRENT"
+    };
+    let bill = MonthlyBill {
+        id: uuid::Uuid::new_v4().to_string(),
+        membership_id: membership.id.clone(),
+        member_id: membership.member_id.clone(),
+        membership_plan_id: membership.membership_plan_id.clone(),
+        billing_period: billing_service::cycle_key(from),
+        period_start: from_str.clone(),
+        period_end: to_str.clone(),
+        due_date: if postpaid {
+            to_str.clone()
+        } else {
+            from_str.clone()
+        },
+        expected_amount: amount,
+        paid_amount: 0,
+        discount_amount: 0,
+        status: status.to_string(),
+        coverage_kind: "custom".to_string(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    if !billing_repository::insert_bill(&tx, &bill)? {
+        return Err(AppError::ConflictError(
+            "This coverage window is already recorded".into(),
+        ));
+    }
+
+    let receipt_number = payment_repository::next_receipt_number(&tx)?;
+    let payment = Payment {
+        id: uuid::Uuid::new_v4().to_string(),
+        receipt_number: receipt_number.clone(),
+        member_id: request.member_id.clone(),
+        amount,
+        discount_amount: 0,
+        payment_method: request.payment_method.clone(),
+        payment_date,
+        membership_plan_id: membership.membership_plan_id.clone(),
+        membership_start_date: from_str.clone(),
+        membership_expiry_date: to_str.clone(),
+        payment_month,
+        description: None,
+        reference: None,
+        notes,
+        is_voided: false,
+        voided_at: None,
+        void_reason: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    payment_repository::create(&tx, &payment)?;
+    payment_repository::set_recurring_metadata(
+        &tx,
+        &payment.id,
+        request.idempotency_key.as_deref(),
+    )?;
+    billing_service::allocate_payment(&tx, &payment.id, std::slice::from_ref(&bill), amount, &now)?;
+
+    let receipt = Receipt {
+        id: uuid::Uuid::new_v4().to_string(),
+        receipt_number: receipt_number.clone(),
+        payment_id: payment.id.clone(),
+        issued_at: now.clone(),
+        created_at: now,
+    };
+    receipt_repository::create(&tx, &receipt)?;
+    tx.commit()?;
+
+    log::info!(
+        "Custom coverage payment {} recorded: Rs. {} for {}..{}",
+        receipt_number,
+        amount,
+        from_str,
+        to_str
+    );
+
+    payment_service::resolve_single(conn, payment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::migrations;
+    use rusqlite::{params, Connection};
+
+    fn test_db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+        conn
+    }
+
+    fn setup(conn: &Connection) -> (String, String) {
+        let now = now_iso8601();
+        let member_id = "member-1".to_string();
+        let plan_id = "plan-1".to_string();
+        conn.execute(
+            "INSERT INTO membership_plans(id,name,duration_days,price,is_active,created_at,updated_at) \
+             VALUES(?1,'Monthly',30,3000,1,?2,?2)",
+            params![plan_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO members(id,member_number,full_name,membership_plan_id,is_archived,created_at,updated_at) \
+             VALUES(?1,'GYM-1','Ali',?2,0,?3,?3)",
+            params![member_id, plan_id, now],
+        )
+        .unwrap();
+        billing_service::create_membership_for_plan(
+            conn,
+            &member_id,
+            &plan_id,
+            &today_iso(),
+            None,
+        )
+        .unwrap();
+        (member_id, plan_id)
+    }
+
+    #[test]
+    fn prorates_by_day_and_rounds() {
+        assert_eq!(prorated_amount(3000, 30, 30), 3000);
+        assert_eq!(prorated_amount(3000, 30, 15), 1500);
+        assert_eq!(prorated_amount(3000, 30, 1), 100);
+        assert_eq!(prorated_amount(0, 30, 10), 0);
+    }
+
+    #[test]
+    fn creates_custom_bill_payment_and_receipt() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let start = parse_date(&today_iso()).unwrap() + Duration::days(30);
+        let end = start + Duration::days(9);
+        let preview = preview(
+            &conn,
+            &member_id,
+            &start.format("%Y-%m-%d").to_string(),
+            &end.format("%Y-%m-%d").to_string(),
+        )
+        .unwrap();
+        assert_eq!(preview.days, 10);
+        assert_eq!(preview.amount, 1000);
+
+        let payment = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id: member_id.clone(),
+                membership_plan_id: plan_id,
+                from_date: start.format("%Y-%m-%d").to_string(),
+                to_date: end.format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("custom-1".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(payment.amount, 1000);
+        assert_eq!(payment.membership_start_date, start.format("%Y-%m-%d").to_string());
+        assert_eq!(payment.membership_expiry_date, end.format("%Y-%m-%d").to_string());
+
+        let bills = billing_repository::list_member_bills(&conn, &member_id).unwrap();
+        let custom = bills
+            .iter()
+            .find(|b| b.coverage_kind == "custom")
+            .expect("custom bill");
+        assert_eq!(custom.expected_amount, 1000);
+        assert_eq!(custom.paid_amount, 1000);
+        assert_eq!(custom.status, "PAID");
+        assert_eq!(
+            billing_service::paid_through(&conn, &member_id).unwrap().as_deref(),
+            Some(end.format("%Y-%m-%d").to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_window() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let today = parse_date(&today_iso()).unwrap();
+        let result = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id,
+                membership_plan_id: plan_id,
+                from_date: today.format("%Y-%m-%d").to_string(),
+                to_date: (today + Duration::days(5)).format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("overlap".into()),
+            },
+        );
+        assert!(matches!(result, Err(AppError::ConflictError(_))));
+    }
+
+    #[test]
+    fn cycles_continue_after_a_custom_window_without_overlap() {
+        let conn = test_db();
+        let (member_id, _) = setup(&conn);
+        let start = parse_date(&today_iso()).unwrap() + Duration::days(30);
+        let end = start + Duration::days(44);
+        create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id: member_id.clone(),
+                membership_plan_id: "plan-1".into(),
+                from_date: start.format("%Y-%m-%d").to_string(),
+                to_date: end.format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("custom-long".into()),
+            },
+        )
+        .unwrap();
+
+        let future = end + Duration::days(40);
+        billing_service::ensure_billing_generated_at(&conn, &member_id, future).unwrap();
+        let bills = billing_repository::list_member_bills(&conn, &member_id).unwrap();
+        for pair in bills.windows(2) {
+            assert!(
+                pair[0].period_end < pair[1].period_start,
+                "bills overlap: {:?} / {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(
+            bills
+                .iter()
+                .any(|b| b.period_start == (end + Duration::days(1)).format("%Y-%m-%d").to_string()),
+            "generation should continue the day after the custom window"
+        );
+    }
+
+    #[test]
+    fn prorated_amount_does_not_wrap_on_overflow() {
+        assert_eq!(prorated_amount(i64::MAX, 1, 2), i64::MAX);
+    }
+
+    #[test]
+    fn rejects_coverage_before_billing_start() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let today = parse_date(&today_iso()).unwrap();
+        let result = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id,
+                membership_plan_id: plan_id,
+                from_date: (today - Duration::days(1)).format("%Y-%m-%d").to_string(),
+                to_date: (today - Duration::days(1)).format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("before-start".into()),
+            },
+        );
+        assert!(matches!(result, Err(AppError::ValidationError(_))));
+    }
+
+    #[test]
+    fn idempotency_key_must_match_the_same_request() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let start = parse_date(&today_iso()).unwrap() + Duration::days(30);
+        let end = start + Duration::days(9);
+        let request = CreateCustomPaymentRequest {
+            member_id: member_id.clone(),
+            membership_plan_id: plan_id,
+            from_date: start.format("%Y-%m-%d").to_string(),
+            to_date: end.format("%Y-%m-%d").to_string(),
+            payment_method: "Cash".into(),
+            payment_date: None,
+            payment_month: None,
+            notes: None,
+            expected_amount: None,
+            idempotency_key: Some("same-key".into()),
+        };
+        create(&conn, request).unwrap();
+
+        let different = CreateCustomPaymentRequest {
+            member_id,
+            membership_plan_id: "plan-1".into(),
+            from_date: start.format("%Y-%m-%d").to_string(),
+            to_date: (end + Duration::days(1)).format("%Y-%m-%d").to_string(),
+            payment_method: "Cash".into(),
+            payment_date: None,
+            payment_month: None,
+            notes: None,
+            expected_amount: None,
+            idempotency_key: Some("same-key".into()),
+        };
+        assert!(matches!(
+            create(&conn, different),
+            Err(AppError::ConflictError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_stale_expected_amount() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let start = parse_date(&today_iso()).unwrap() + Duration::days(30);
+        let end = start + Duration::days(9);
+        let request = CreateCustomPaymentRequest {
+            member_id,
+            membership_plan_id: plan_id,
+            from_date: start.format("%Y-%m-%d").to_string(),
+            to_date: end.format("%Y-%m-%d").to_string(),
+            payment_method: "Cash".into(),
+            payment_date: None,
+            payment_month: None,
+            notes: None,
+            expected_amount: Some(999),
+            idempotency_key: Some("stale-fee".into()),
+        };
+        assert!(matches!(
+            create(&conn, request),
+            Err(AppError::ConflictError(_))
+        ));
+    }
+}

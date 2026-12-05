@@ -207,6 +207,18 @@ fn ensure_legacy_membership(
     Ok(Some(membership))
 }
 
+/// Day-prorated fee for an inclusive coverage window. Rounded to the nearest
+/// rupee with a minimum of 1 (free plans stay at 0).
+pub fn prorated_amount(agreed_fee: i64, cycle_days: i64, days: i64) -> i64 {
+    if agreed_fee <= 0 || days <= 0 || cycle_days <= 0 {
+        return 0;
+    }
+    let numerator = i128::from(agreed_fee) * i128::from(days);
+    let cycle = i128::from(cycle_days);
+    let rounded = (numerator + cycle / 2) / cycle;
+    i64::try_from(rounded.max(1)).unwrap_or(i64::MAX)
+}
+
 pub fn ensure_monthly_billing_generated(
     conn: &Connection,
     member_id: &str,
@@ -214,12 +226,11 @@ pub fn ensure_monthly_billing_generated(
     ensure_billing_generated_at(conn, member_id, parse_date(&today_iso())?)
 }
 
-fn ensure_billing_generated_at(
+pub(crate) fn ensure_billing_generated_at(
     conn: &Connection,
     member_id: &str,
     current: NaiveDate,
-) -> Result<usize, AppError> {
-    let Some(membership) = ensure_legacy_membership(conn, member_id)? else {
+) -> Result<usize, AppError> {    let Some(membership) = ensure_legacy_membership(conn, member_id)? else {
         return Ok(0);
     };
     if membership.status != "active" || membership.ended_at.is_some() {
@@ -241,54 +252,133 @@ fn ensure_billing_generated_at(
     }
     let mut cursor = configured_start.max(enrollment);
     let mut inserted = 0;
+    let postpaid = is_postpaid(conn);
     while cursor <= current {
         let following = cursor + Duration::days(cycle_days);
         let period_end = following - Duration::days(1);
+        let cursor_str = cursor.format("%Y-%m-%d").to_string();
+        let period_end_str = period_end.format("%Y-%m-%d").to_string();
+        // A custom (or already recorded) coverage window may occupy part of this
+        // proposed cycle. Bill any uncovered prefix first, then jump past it.
+        if let Some((overlap_start, overlap_end)) = billing_repository::first_overlapping_bill(
+            conn,
+            &membership.id,
+            &cursor_str,
+            &period_end_str,
+        )? {
+            let overlap_start = parse_date(&overlap_start)?;
+            let overlap_end = parse_date(&overlap_end)?;
+            if cursor < overlap_start {
+                let gap_end = overlap_start - Duration::days(1);
+                let gap_days = (gap_end - cursor).num_days() + 1;
+                let gap_start_str = cursor.format("%Y-%m-%d").to_string();
+                let gap_end_str = gap_end.format("%Y-%m-%d").to_string();
+                let bill = MonthlyBill {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    membership_id: membership.id.clone(),
+                    member_id: membership.member_id.clone(),
+                    membership_plan_id: membership.membership_plan_id.clone(),
+                    billing_period: cycle_key(cursor),
+                    period_start: gap_start_str.clone(),
+                    period_end: gap_end_str.clone(),
+                    due_date: if postpaid {
+                        gap_end_str
+                    } else {
+                        gap_start_str
+                    },
+                    expected_amount: prorated_amount(
+                        membership.agreed_fee,
+                        cycle_days,
+                        gap_days,
+                    ),
+                    paid_amount: 0,
+                    discount_amount: 0,
+                    status: if current < overlap_start {
+                        "CURRENT".into()
+                    } else {
+                        "DUE".into()
+                    },
+                    coverage_kind: "cycle".into(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                };
+                if billing_repository::insert_bill(conn, &bill)? {
+                    inserted += 1;
+                }
+            }
+            let next = overlap_end + Duration::days(1);
+            if next <= cursor {
+                break;
+            }
+            cursor = next;
+            continue;
+        }
         let bill = MonthlyBill {
             id: uuid::Uuid::new_v4().to_string(),
             membership_id: membership.id.clone(),
             member_id: membership.member_id.clone(),
             membership_plan_id: membership.membership_plan_id.clone(),
             billing_period: cycle_key(cursor),
-            period_start: cursor.format("%Y-%m-%d").to_string(),
-            period_end: period_end.format("%Y-%m-%d").to_string(),
-            due_date: cursor.format("%Y-%m-%d").to_string(),
+            period_start: cursor_str.clone(),
+            period_end: period_end_str.clone(),
+            due_date: if postpaid {
+                period_end_str
+            } else {
+                cursor_str
+            },
             expected_amount: membership.agreed_fee,
             paid_amount: 0,
             discount_amount: 0,
-            status: if current < following {
+            status: if (postpaid && current < period_end) || (!postpaid && current < following) {
                 "CURRENT".into()
             } else {
                 "DUE".into()
             },
+            coverage_kind: "cycle".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
-        if !billing_repository::bill_exists_for_start(conn, &membership.id, &bill.period_start)?
-            && billing_repository::insert_bill(conn, &bill)?
-        {
+        if billing_repository::insert_bill(conn, &bill)? {
             inserted += 1;
         }
         cursor = following;
     }
     // A CURRENT row naturally becomes DUE when its plan-duration cycle expires.
-    conn.execute(
-        "UPDATE monthly_membership_bills SET status='DUE', updated_at=?1 \
-        WHERE period_end < ?2 AND paid_amount=0 AND status='CURRENT'",
-        rusqlite::params![now, current.format("%Y-%m-%d").to_string()],
-    )?;
+    let current_str = current.format("%Y-%m-%d").to_string();
+    if postpaid {
+        conn.execute(
+            "UPDATE monthly_membership_bills SET status='DUE', updated_at=?1 \
+             WHERE period_end <= ?2 AND paid_amount=0 AND status='CURRENT'",
+            rusqlite::params![now, current_str],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE monthly_membership_bills SET status='DUE', updated_at=?1 \
+             WHERE period_end < ?2 AND paid_amount=0 AND status='CURRENT'",
+            rusqlite::params![now, current_str],
+        )?;
+    }
     Ok(inserted)
 }
 
-/// Total unresolved amount across a member's outstanding bills (past/current
-/// dues that have not been fully paid yet). Ordered-oldest outstanding bills
-/// are the natural FIFO targets for any payment.
+/// Total unresolved amount across a member's outstanding bills. Under postpaid
+/// billing only periods that have already ended are considered due; the running
+/// period is not owed until its end date.
 pub fn outstanding_amount(conn: &Connection, member_id: &str) -> Result<i64, AppError> {
+    let postpaid = is_postpaid(conn);
+    let today = today_iso();
     let bills = billing_repository::list_outstanding_bills(conn, member_id)?;
     Ok(bills
         .iter()
+        .filter(|b| !postpaid || b.period_end.as_str() <= today.as_str())
         .map(|b| (b.expected_amount - b.paid_amount - b.discount_amount).max(0))
         .sum())
+}
+
+/// Whether fees are collected at period end (`postpaid`, default) or period
+/// start (`prepaid`).
+pub fn is_postpaid(conn: &Connection) -> bool {
+    crate::repositories::settings_repository::get_billing_settings(conn).timing == "postpaid"
 }
 
 /// Money already collected for billing periods that have not started yet
@@ -404,6 +494,7 @@ pub fn generate_future_bills(
             paid_amount: 0,
             discount_amount: 0,
             status: "CURRENT".into(),
+            coverage_kind: "cycle".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -494,33 +585,76 @@ pub fn get_billing_summary(
         None => billing_repository::get_latest_membership(conn, member_id)?,
     };
     let today = today_iso();
+    let postpaid = is_postpaid(conn);
     let bills = billing_repository::list_member_bills(conn, member_id)?;
-    let previous_dues = bills
-        .iter()
-        .filter(|b| b.period_end.as_str() < today.as_str())
-        .map(|b| {
-            (b.expected_amount - b.paid_amount - b.discount_amount).max(0)
-        })
-        .sum();
-    let current_month_fee = bills
-        .iter()
-        .filter(|b| {
-            b.period_start.as_str() <= today.as_str() && b.period_end.as_str() >= today.as_str()
-        })
-        .map(|b| {
-            (b.expected_amount - b.paid_amount - b.discount_amount).max(0)
-        })
-        .sum();
-    let total_outstanding = bills
-        .iter()
-        .map(|b| (b.expected_amount - b.paid_amount - b.discount_amount).max(0))
-        .sum();
+    let unpaid = |b: &MonthlyBill| (b.expected_amount - b.paid_amount - b.discount_amount).max(0);
+    let previous_dues: i64 = if postpaid {
+        bills
+            .iter()
+            .filter(|b| b.period_end.as_str() <= today.as_str())
+            .map(unpaid)
+            .sum()
+    } else {
+        bills
+            .iter()
+            .filter(|b| b.period_end.as_str() < today.as_str())
+            .map(unpaid)
+            .sum()
+    };
+    let current_month_fee: i64 = if postpaid {
+        bills
+            .iter()
+            .filter(|b| {
+                b.period_start.as_str() <= today.as_str() && b.period_end.as_str() > today.as_str()
+            })
+            .map(unpaid)
+            .sum()
+    } else {
+        bills
+            .iter()
+            .filter(|b| {
+                b.period_start.as_str() <= today.as_str() && b.period_end.as_str() >= today.as_str()
+            })
+            .map(unpaid)
+            .sum()
+    };
+    let total_outstanding: i64 = if postpaid {
+        previous_dues
+    } else {
+        bills.iter().map(unpaid).sum()
+    };
     let plan_name = match &membership {
         Some(m) => {
             membership_plan_repository::get_by_id(conn, &m.membership_plan_id)?.map(|p| p.name)
         }
         None => None,
     };
+    let paid_through = paid_through(conn, member_id)?;
+    let (last_payment_date, legacy_expiry): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT MAX(payment_date), MAX(membership_expiry_date) FROM payments \
+         WHERE member_id=?1 AND is_voided=0",
+        rusqlite::params![member_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let coverage_end = bills
+        .iter()
+        .filter(|b| {
+            unpaid(b) == 0
+                || (postpaid && b.period_start.as_str() <= today.as_str())
+        })
+        .map(|b| b.period_end.as_str())
+        .max()
+        .map(str::to_string)
+        .or(legacy_expiry);
+    let today_date = parse_date(&today)?;
+    let days_since_last_payment = last_payment_date
+        .as_deref()
+        .and_then(|value| parse_date(value).ok())
+        .map(|date| (today_date - date).num_days());
+    let days_left = coverage_end
+        .as_deref()
+        .and_then(|value| parse_date(value).ok())
+        .map(|date| (date - today_date).num_days());
     Ok(MembershipBillingSummary {
         membership_id: membership.as_ref().map(|m| m.id.clone()),
         membership_plan_id: membership.as_ref().map(|m| m.membership_plan_id.clone()),
@@ -531,6 +665,11 @@ pub fn get_billing_summary(
         previous_dues,
         current_month_fee,
         total_outstanding,
+        paid_through,
+        coverage_end,
+        last_payment_date,
+        days_since_last_payment,
+        days_left,
         bills: bills.into_iter().map(MonthlyBillResponse::from).collect(),
     })
 }
@@ -558,6 +697,13 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         migrations::run_migrations(&mut conn).unwrap();
+        crate::repositories::settings_repository::save_billing_settings(
+            &conn,
+            &crate::repositories::settings_repository::BillingSettings {
+                timing: "prepaid".into(),
+            },
+        )
+        .unwrap();
         let now = now_iso8601();
         let member = "member-1".to_string();
         let plan = "plan-1".to_string();
@@ -839,5 +985,173 @@ mod tests {
         );
         assert_eq!(bills[2].period_start, today.format("%Y-%m-%d").to_string());
         assert_eq!(bills[2].status, "CURRENT");
+    }
+
+    #[test]
+    fn postpaid_excludes_running_period_from_outstanding_and_dates_due_at_end() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        migrations::run_migrations(&mut conn).unwrap();
+        // Fresh database: billing timing defaults to postpaid.
+        let now = now_iso8601();
+        conn.execute(
+            "INSERT INTO membership_plans(id,name,duration_days,price,is_active,created_at,updated_at) \
+             VALUES('plan-1','Monthly',30,2000,1,?1,?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO members(id,member_number,full_name,membership_plan_id,is_archived,created_at,updated_at) \
+             VALUES('member-1','GYM-1','Ali','plan-1',0,?1,?1)",
+            params![now],
+        )
+        .unwrap();
+        let current = parse_date(&today_iso()).unwrap();
+        let start = current - Duration::days(40);
+        create_membership_for_plan(
+            &conn,
+            "member-1",
+            "plan-1",
+            &start.format("%Y-%m-%d").to_string(),
+            None,
+        )
+        .unwrap();
+
+        let summary = get_billing_summary(&conn, "member-1").unwrap();
+        assert_eq!(summary.bills.len(), 2);
+        assert_eq!(summary.bills[0].status, "DUE");
+        assert_eq!(summary.bills[0].due_date, summary.bills[0].period_end);
+        assert_eq!(summary.previous_dues, 2000);
+        assert_eq!(summary.current_month_fee, 2000);
+        assert_eq!(summary.total_outstanding, 2000);
+    }
+
+    #[test]
+    fn switching_to_postpaid_does_not_make_running_period_outstanding() {
+        let (conn, member, plan) = setup();
+        let current = parse_date(&today_iso()).unwrap();
+        let start = current - Duration::days(40);
+        create_membership_for_plan(
+            &conn,
+            &member,
+            &plan,
+            &start.format("%Y-%m-%d").to_string(),
+            None,
+        )
+        .unwrap();
+
+        let bills = billing_repository::list_member_bills(&conn, &member).unwrap();
+        assert_eq!(bills.len(), 2);
+        // Prepaid-created rows keep their stored due date.
+        assert_eq!(bills[0].due_date, bills[0].period_start);
+        assert_eq!(bills[1].due_date, bills[1].period_start);
+        assert!(bills[1].period_end.as_str() > today_iso().as_str());
+
+        crate::repositories::settings_repository::save_billing_settings(
+            &conn,
+            &crate::repositories::settings_repository::BillingSettings {
+                timing: "postpaid".into(),
+            },
+        )
+        .unwrap();
+
+        let summary = get_billing_summary(&conn, &member).unwrap();
+        assert_eq!(summary.previous_dues, 2000);
+        assert_eq!(summary.current_month_fee, 2000);
+        assert_eq!(summary.total_outstanding, 2000);
+        assert_eq!(outstanding_amount(&conn, &member).unwrap(), 2000);
+        assert_eq!(
+            billing_repository::total_outstanding(&conn).unwrap(),
+            2000
+        );
+    }
+
+    #[test]
+    fn prepaid_unpaid_successor_does_not_extend_coverage() {
+        let (conn, member, plan) = setup();
+        let current = parse_date(&today_iso()).unwrap();
+        let start = current - Duration::days(40);
+        create_membership_for_plan(
+            &conn,
+            &member,
+            &plan,
+            &start.format("%Y-%m-%d").to_string(),
+            None,
+        )
+        .unwrap();
+
+        let bills = billing_repository::list_member_bills(&conn, &member).unwrap();
+        let first = bills.first().unwrap();
+        crate::services::payment_service::create_payment(
+            &conn,
+            CreatePaymentRequest {
+                member_id: member.clone(),
+                membership_plan_id: plan,
+                amount: first.expected_amount,
+                payment_method: "Cash".into(),
+                payment_date: today_iso(),
+                payment_month: None,
+                description: None,
+                reference: None,
+                notes: None,
+                idempotency_key: Some("coverage-first".into()),
+                discounts: None,
+                bill_ids: Some(vec![first.id.clone()]),
+            },
+        )
+        .unwrap();
+
+        let summary = get_billing_summary(&conn, &member).unwrap();
+        assert_eq!(summary.paid_through.as_deref(), Some(first.period_end.as_str()));
+        assert_eq!(summary.coverage_end.as_deref(), Some(first.period_end.as_str()));
+    }
+
+    #[test]
+    fn generation_bills_gap_before_a_later_custom_window() {
+        let (conn, member, plan) = setup();
+        let current = parse_date(&today_iso()).unwrap();
+        let start = current - Duration::days(40);
+        create_membership_for_plan(
+            &conn,
+            &member,
+            &plan,
+            &start.format("%Y-%m-%d").to_string(),
+            None,
+        )
+        .unwrap();
+
+        let bills = billing_repository::list_member_bills(&conn, &member).unwrap();
+        let last_end = parse_date(&bills.last().unwrap().period_end).unwrap();
+        let custom_from = last_end + Duration::days(2);
+        let custom_to = custom_from + Duration::days(4);
+        crate::services::custom_payment_service::create(
+            &conn,
+            crate::dto::custom_payment::CreateCustomPaymentRequest {
+                member_id: member.clone(),
+                membership_plan_id: plan,
+                from_date: custom_from.format("%Y-%m-%d").to_string(),
+                to_date: custom_to.format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("gap-custom".into()),
+            },
+        )
+        .unwrap();
+
+        ensure_billing_generated_at(&conn, &member, custom_to + Duration::days(40)).unwrap();
+        let bills = billing_repository::list_member_bills(&conn, &member).unwrap();
+        let gap_start = (last_end + Duration::days(1)).format("%Y-%m-%d").to_string();
+        let gap_end = (custom_from - Duration::days(1)).format("%Y-%m-%d").to_string();
+        let gap = bills
+            .iter()
+            .find(|b| b.period_start == gap_start && b.period_end == gap_end)
+            .expect("uncovered prefix should be billed");
+        assert_eq!(gap.expected_amount, prorated_amount(2000, 30, 1));
+        for pair in bills.windows(2) {
+            assert!(pair[0].period_end < pair[1].period_start);
+        }
     }
 }

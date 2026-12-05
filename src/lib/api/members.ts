@@ -21,6 +21,7 @@ export interface MemberResponse {
   membership_status: string | null;
   monthly_fee: number | null;
   outstanding_balance: number;
+  days_since_last_payment: number | null;
   is_paid: boolean;
   created_at: string;
   updated_at: string;

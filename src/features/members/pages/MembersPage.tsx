@@ -895,6 +895,7 @@ export function MembersPage({
                     </span>
                   </th>
                   <th className="px-4 py-3 text-left">Status</th>
+                  <th className="px-4 py-3 text-right">Days Since Payment</th>
                   <th
                     onClick={() => toggleSort("outstanding_balance")}
                     className="cursor-pointer select-none px-4 py-3 text-right hover:text-text-primary"
@@ -994,6 +995,13 @@ export function MembersPage({
                           <Badge variant={m.is_paid ? "active" : "danger"}>
                             {m.is_paid ? "Paid" : "Unpaid"}
                           </Badge>
+                        </td>
+
+                        {/* Days Since Last Payment */}
+                        <td className="px-4 py-3 text-right font-medium text-text-primary">
+                          {m.days_since_last_payment != null
+                            ? `${m.days_since_last_payment} days`
+                            : "—"}
                         </td>
 
                         {/* Balance */}
@@ -1104,7 +1112,7 @@ export function MembersPage({
                       {/* Expandable Member Details Row */}
                       {isExpanded && (
                         <tr>
-                          <td colSpan={8} className="p-0 border-b border-border">
+                          <td colSpan={9} className="p-0 border-b border-border">
                             <MemberDetailRow
                               member={m}
                               onEdit={openEditForm}

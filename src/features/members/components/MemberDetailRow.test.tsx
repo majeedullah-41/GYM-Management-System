@@ -34,6 +34,7 @@ const member: MemberResponse = {
   membership_status: "active",
   monthly_fee: 2000,
   outstanding_balance: -4000,
+  days_since_last_payment: null,
   is_paid: true,
   created_at: "2026-06-25T10:00:00Z",
   updated_at: "2026-06-25T10:00:00Z",

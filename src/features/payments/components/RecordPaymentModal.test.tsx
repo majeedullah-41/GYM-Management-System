@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../../components/feedback/ToastProvider";
 import { RecordPaymentModal } from "./RecordPaymentModal";
 import type {
-  AdvancePaymentPreview,
+  CustomCoveragePreview,
   PaymentSummary,
   PaymentResponse,
 } from "../../../lib/api/payments";
@@ -13,8 +13,8 @@ import type { PlanResponse } from "../../../lib/api/membership-plans";
 
 const mocks = vi.hoisted(() => ({
   createPayment: vi.fn(),
-  createAdvancePayment: vi.fn(),
-  previewAdvancePayment: vi.fn(),
+  createCustomPayment: vi.fn(),
+  previewCustomPayment: vi.fn(),
   getPaymentSummary: vi.fn(),
   listMemberPayments: vi.fn(),
   listMembers: vi.fn(),
@@ -24,8 +24,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../../../lib/api/payments", () => ({
   createPayment: mocks.createPayment,
-  createAdvancePayment: mocks.createAdvancePayment,
-  previewAdvancePayment: mocks.previewAdvancePayment,
+  createCustomPayment: mocks.createCustomPayment,
+  previewCustomPayment: mocks.previewCustomPayment,
   getPaymentSummary: mocks.getPaymentSummary,
   listMemberPayments: mocks.listMemberPayments,
   PAYMENT_METHODS: ["Cash", "Bank Transfer", "Card", "Other"],
@@ -68,6 +68,7 @@ const mockMember: MemberResponse = {
   membership_status: "active",
   monthly_fee: 1000,
   outstanding_balance: 4000,
+  days_since_last_payment: null,
   is_paid: false,
   created_at: "2026-06-25T10:00:00Z",
   updated_at: "2026-06-25T10:00:00Z",
@@ -98,6 +99,12 @@ const mockSummaryWithPastDuesAndCurrent: PaymentSummary = {
   membership_expiry_date: null,
   previous_dues: 3000,
   current_month_fee: 1000,
+  paid_through: null,
+  coverage_end: "2026-10-24",
+  last_payment_date: null,
+  days_since_last_payment: null,
+  days_left: 0,
+  billing_timing: "postpaid",
   bills: [
     {
       id: "bill-past-1",
@@ -112,6 +119,7 @@ const mockSummaryWithPastDuesAndCurrent: PaymentSummary = {
       discount_amount: 0,
       remaining_amount: 1000,
       status: "DUE",
+      coverage_kind: "cycle",
     },
     {
       id: "bill-past-2",
@@ -126,6 +134,7 @@ const mockSummaryWithPastDuesAndCurrent: PaymentSummary = {
       discount_amount: 0,
       remaining_amount: 1000,
       status: "DUE",
+      coverage_kind: "cycle",
     },
     {
       id: "bill-past-3",
@@ -140,6 +149,7 @@ const mockSummaryWithPastDuesAndCurrent: PaymentSummary = {
       discount_amount: 0,
       remaining_amount: 1000,
       status: "DUE",
+      coverage_kind: "cycle",
     },
     {
       id: "bill-current",
@@ -154,6 +164,7 @@ const mockSummaryWithPastDuesAndCurrent: PaymentSummary = {
       discount_amount: 0,
       remaining_amount: 1000,
       status: "CURRENT",
+      coverage_kind: "cycle",
     },
   ],
 };
@@ -169,6 +180,12 @@ const mockSummaryFullyPaid: PaymentSummary = {
   membership_expiry_date: null,
   previous_dues: 0,
   current_month_fee: 0,
+  paid_through: "2026-10-23",
+  coverage_end: "2026-10-23",
+  last_payment_date: "2026-09-24",
+  days_since_last_payment: 70,
+  days_left: -41,
+  billing_timing: "postpaid",
   bills: [
     {
       id: "bill-paid-1",
@@ -183,6 +200,7 @@ const mockSummaryFullyPaid: PaymentSummary = {
       discount_amount: 0,
       remaining_amount: 0,
       status: "PAID",
+      coverage_kind: "cycle",
     },
     {
       id: "bill-paid-2",
@@ -197,28 +215,27 @@ const mockSummaryFullyPaid: PaymentSummary = {
       discount_amount: 0,
       remaining_amount: 0,
       status: "PAID",
+      coverage_kind: "cycle",
     },
   ],
 };
 
-function makePreview(
-  overrides: Partial<AdvancePaymentPreview> = {},
-): AdvancePaymentPreview {
+function makeCustomPreview(
+  overrides: Partial<CustomCoveragePreview> = {},
+): CustomCoveragePreview {
   return {
     member_id: "member-1",
-    member_name: "Ahmad Khan",
-    member_number: "GYM-000001",
     membership_plan_id: "plan-1",
     plan_name: "Monthly Plan",
-    fee: 1000,
-    period_count: 1,
-    paid_through: "2026-10-23",
-    coverage_start: "2026-10-24",
-    coverage_end: "2026-11-22",
-    coverage_periods: [],
-    outstanding_dues: 0,
-    future_total: 1000,
-    total: 1000,
+    agreed_fee: 1000,
+    billing_cycle_days: 30,
+    from_date: "2026-10-24",
+    to_date: "2026-11-22",
+    days: 30,
+    amount: 1000,
+    next_start_date: "2026-11-23",
+    overlaps: false,
+    error: null,
     ...overrides,
   };
 }
@@ -233,22 +250,14 @@ describe("RecordPaymentModal period selection", () => {
       visible_fields: ["amount", "method", "date", "summary", "notes"],
     });
     mocks.getPaymentSummary.mockResolvedValue(mockSummaryWithPastDuesAndCurrent);
-    mocks.previewAdvancePayment.mockImplementation((_memberId: string, count: number) =>
-      Promise.resolve(
-        makePreview({
-          period_count: count,
-          future_total: 1000 * count,
-          total: 1000 * count,
-        }),
-      ),
-    );
+    mocks.previewCustomPayment.mockResolvedValue(makeCustomPreview());
   });
 
   afterEach(() => {
     cleanup();
   });
 
-  it("defaults to selecting only current month when past dues exist", async () => {
+  it("defaults to selecting all ended postpaid periods when past dues exist", async () => {
     render(
       <ToastProvider>
         <RecordPaymentModal
@@ -261,19 +270,17 @@ describe("RecordPaymentModal period selection", () => {
     );
 
     // Outstanding due shows Rs. 4,000
-    expect(await screen.findByText("Rs. 4,000", {}, { timeout: 5000 })).toBeInTheDocument();
-
-    // Default amount input is prefilled with 1000 (current month only!), NOT 4000
-    const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
-    expect(amountInput.value).toBe("1000");
-
-    // Notice banner informs user about the unselected past dues
     expect(
-      screen.getByText(/will remain outstanding as Due/i),
-    ).toBeInTheDocument();
+      (await screen.findAllByText("Rs. 4,000", {}, { timeout: 5000 })).length,
+    ).toBeGreaterThan(0);
+
+    // All ended periods are due under postpaid billing.
+    const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
+    expect(amountInput.value).toBe("4000");
+    expect(screen.getByText(/Selected Total \(4 of 4 periods\)/)).toBeInTheDocument();
   });
 
-  it("pays ONLY the current month and excludes past dues on submit", async () => {
+  it("pays all ended postpaid periods on submit", async () => {
     const user = userEvent.setup();
     const onRecorded = vi.fn();
     const fakePayment: PaymentResponse = {
@@ -314,20 +321,20 @@ describe("RecordPaymentModal period selection", () => {
       </ToastProvider>,
     );
 
-    await screen.findByText("Rs. 4,000");
+    await screen.findAllByText("Rs. 4,000");
 
     // Click Record Payment button
     const recordBtn = screen.getByRole("button", { name: /^record payment$/i });
     await user.click(recordBtn);
 
-    // Verify createPayment received ONLY the bill-current id!
+    // Verify createPayment received every ended period.
     expect(mocks.createPayment).toHaveBeenCalledTimes(1);
     expect(mocks.createPayment).toHaveBeenCalledWith(
       expect.objectContaining({
         member_id: "member-1",
         membership_plan_id: "plan-1",
-        amount: 1000,
-        bill_ids: ["bill-current"],
+        amount: 4000,
+        bill_ids: ["bill-past-1", "bill-past-2", "bill-past-3", "bill-current"],
       }),
     );
   });
@@ -345,11 +352,11 @@ describe("RecordPaymentModal period selection", () => {
       </ToastProvider>,
     );
 
-    await screen.findByText("Rs. 4,000");
+    await screen.findAllByText("Rs. 4,000");
 
-    // Click select-all checkbox in table header
-    const selectAllCheckbox = screen.getByTitle(/select all/i);
-    await user.click(selectAllCheckbox);
+    // All ended periods start selected; clear them, then select all again.
+    await user.click(screen.getByTitle(/deselect all/i));
+    await user.click(screen.getByTitle(/select all/i));
 
     // Amount input should now update to 4000
     const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
@@ -382,32 +389,31 @@ describe("RecordPaymentModal period selection", () => {
       </ToastProvider>,
     );
 
-    await screen.findByText("Rs. 4,000");
+    await screen.findAllByText("Rs. 4,000");
 
-    // Initially only current month (1000) is selected
-    // Click the row for 2026-06 to also mark it
+    // All ended periods start selected; unmark the 2026-06 period.
     const pastRow = screen.getByText(/25 Jun 2026 to 24 Jul 2026/i);
     await user.click(pastRow);
 
-    // Amount should now be 2000 (two marked periods)
+    // Amount should now be 3000 (three marked periods)
     const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
-    expect(amountInput.value).toBe("2000");
+    expect(amountInput.value).toBe("3000");
 
     // Submit payment
-    mocks.createPayment.mockResolvedValue({ id: "pay-two" });
+    mocks.createPayment.mockResolvedValue({ id: "pay-three" });
     const recordBtn = screen.getByRole("button", { name: /^record payment$/i });
     await user.click(recordBtn);
 
     // Verify createPayment received only the marked periods
     expect(mocks.createPayment).toHaveBeenCalledWith(
       expect.objectContaining({
-        amount: 2000,
-        bill_ids: ["bill-current", "bill-past-1"],
+        amount: 3000,
+        bill_ids: ["bill-past-2", "bill-past-3", "bill-current"],
       }),
     );
   });
 
-  it("keeps the upcoming period locked while dues are outstanding", async () => {
+  it("does not preview custom coverage until the user enables it", async () => {
     render(
       <ToastProvider>
         <RecordPaymentModal
@@ -419,22 +425,20 @@ describe("RecordPaymentModal period selection", () => {
       </ToastProvider>,
     );
 
-    await screen.findByText("Rs. 4,000");
+    await screen.findAllByText("Rs. 4,000");
 
-    expect(screen.queryByText("Pay Upcoming Periods")).not.toBeInTheDocument();
-    expect(
-      screen.getByText("Upcoming periods unlock after all current dues are cleared."),
-    ).toBeInTheDocument();
-    expect(mocks.previewAdvancePayment).not.toHaveBeenCalled();
+    expect(screen.getByText("Pay for a custom coverage window")).toBeInTheDocument();
+    expect(mocks.previewCustomPayment).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /^record payment$/i })).toBeEnabled();
   });
 
-  it("offers upcoming periods to a fully paid member and records the advance payment", async () => {
+  it("previews a prorated custom window and records the coverage payment", async () => {
     const user = userEvent.setup();
     mocks.getPaymentSummary.mockResolvedValue(mockSummaryFullyPaid);
-    mocks.createAdvancePayment.mockResolvedValue({
-      id: "pay-advance",
+    mocks.createCustomPayment.mockResolvedValue({
+      id: "pay-custom",
       receipt_number: "RCP-000009",
-      amount: 3000,
+      amount: 1000,
     } as PaymentResponse);
 
     render(
@@ -448,47 +452,48 @@ describe("RecordPaymentModal period selection", () => {
       </ToastProvider>,
     );
 
-    expect(await screen.findByText("Pay Upcoming Periods")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Record Payment" })).toBeEnabled();
-    expect(mocks.previewAdvancePayment).not.toHaveBeenCalled();
+    await screen.findByText("Pay for a custom coverage window");
+    await user.click(screen.getByLabelText(/pay for a custom coverage window/i));
 
-    await user.click(screen.getByRole("button", { name: "1 Period" }));
+    expect(await screen.findByText("30 of 30")).toBeInTheDocument();
+    expect(mocks.previewCustomPayment).toHaveBeenCalledWith(
+      "member-1",
+      "2026-10-24",
+      "2026-11-22",
+    );
 
-    expect(await screen.findByText("1 × Rs. 1,000 = Rs. 1,000")).toBeInTheDocument();
-    expect(mocks.previewAdvancePayment).toHaveBeenCalledWith("member-1", 1);
-
-    await user.click(screen.getByRole("button", { name: "3 Periods" }));
-    expect(await screen.findByText("3 × Rs. 1,000 = Rs. 3,000")).toBeInTheDocument();
-    expect(mocks.previewAdvancePayment).toHaveBeenLastCalledWith("member-1", 3);
-
-    // The backend total owns the amount field while an advance is armed
     const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
-    expect(amountInput.value).toBe("3000");
+    expect(amountInput.value).toBe("1000");
     expect(amountInput).toHaveAttribute("readonly");
 
-    const payButton = await screen.findByRole("button", { name: /Pay Upcoming Rs\. 3,000/ });
+    const payButton = await screen.findByRole("button", { name: /Pay Rs\. 1,000/ });
     await user.click(payButton);
 
-    expect(mocks.createAdvancePayment).toHaveBeenCalledTimes(1);
-    expect(mocks.createAdvancePayment).toHaveBeenCalledWith(
+    expect(mocks.createCustomPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.createCustomPayment).toHaveBeenCalledWith(
       expect.objectContaining({
         member_id: "member-1",
-        period_count: 3,
+        membership_plan_id: "plan-1",
+        from_date: "2026-10-24",
+        to_date: "2026-11-22",
         payment_method: "Cash",
         payment_date: today,
       }),
     );
     expect(mocks.createPayment).not.toHaveBeenCalled();
     expect(
-      await screen.findByText("Upcoming Payment Recorded Successfully"),
+      await screen.findByText("Coverage Payment Recorded Successfully"),
     ).toBeInTheDocument();
   });
 
-  it("surfaces an upcoming-period preview failure without blocking the form", async () => {
+  it("blocks submission when the custom window overlaps an existing bill", async () => {
     const user = userEvent.setup();
     mocks.getPaymentSummary.mockResolvedValue(mockSummaryFullyPaid);
-    mocks.previewAdvancePayment.mockRejectedValue(
-      new Error("Member has Rs. 1000 outstanding. Clear all dues before paying for upcoming periods."),
+    mocks.previewCustomPayment.mockResolvedValue(
+      makeCustomPreview({
+        overlaps: true,
+        error: "This window overlaps an existing bill. Next free start is 2026-11-23.",
+      }),
     );
 
     render(
@@ -502,15 +507,16 @@ describe("RecordPaymentModal period selection", () => {
       </ToastProvider>,
     );
 
-    await user.click(await screen.findByRole("button", { name: "3 Periods" }));
+    await screen.findByText("Pay for a custom coverage window");
+    await user.click(screen.getByLabelText(/pay for a custom coverage window/i));
 
     expect(
       await screen.findByText(
-        "Member has Rs. 1000 outstanding. Clear all dues before paying for upcoming periods.",
+        "This window overlaps an existing bill. Next free start is 2026-11-23.",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Pay Upcoming" })).toBeDisabled();
-    expect(mocks.createAdvancePayment).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Pay Rs\. 1,000/ })).toBeDisabled();
+    expect(mocks.createCustomPayment).not.toHaveBeenCalled();
     expect(mocks.createPayment).not.toHaveBeenCalled();
   });
 });

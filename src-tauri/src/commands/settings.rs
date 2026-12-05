@@ -5,8 +5,8 @@ use tauri::{AppHandle, Manager, State};
 use crate::database::Database;
 use crate::errors::AppError;
 use crate::repositories::settings_repository::{
-    self, AllSettings, BackupSettings, GymSettings, MemberFormSettings, PaymentFormSettings,
-    PrintSettings, ReceiptSettings, WhatsAppSettings,
+    self, AllSettings, BackupSettings, BillingSettings, GymSettings, MemberFormSettings,
+    PaymentFormSettings, PrintSettings, ReceiptSettings, WhatsAppSettings,
 };
 use crate::services::auth_service::{self, AuthState};
 use crate::services::backup_service::{self, BackupKind};
@@ -61,14 +61,40 @@ pub async fn open_whatsapp_url(url: String) -> Result<(), AppError> {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| AppError::InternalError(format!("Failed to launch WhatsApp: {e}")))?;
+        return Ok(());
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| AppError::InternalError(format!("Failed to launch WhatsApp: {e}")))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| AppError::InternalError(format!("Failed to launch WhatsApp: {e}")))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = trimmed;
+        Err(AppError::InternalError(
+            "Opening WhatsApp is not supported on this operating system".into(),
+        ))
     }
-
-    Ok(())
 }
 
 #[tauri::command]
@@ -143,6 +169,26 @@ pub async fn save_print_settings(
     let conn = state.inner().clone_conn();
     run_db(conn, move |c| {
         settings_repository::save_print_settings(c, &print)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_billing_settings(
+    state: State<'_, Database>,
+) -> Result<BillingSettings, AppError> {
+    let conn = state.inner().clone_conn();
+    run_db(conn, |c| Ok(settings_repository::get_billing_settings(c))).await
+}
+
+#[tauri::command]
+pub async fn save_billing_settings(
+    state: State<'_, Database>,
+    settings: BillingSettings,
+) -> Result<(), AppError> {
+    let conn = state.inner().clone_conn();
+    run_db(conn, move |c| {
+        settings_repository::save_billing_settings(c, &settings)
     })
     .await
 }

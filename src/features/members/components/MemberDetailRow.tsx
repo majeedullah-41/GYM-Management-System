@@ -330,7 +330,11 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
                 Membership Period
               </span>
               <p className="mt-1 font-medium text-text-primary">
-                {formatPeriod(member.membership_start_date, member.membership_expiry_date, "→")}
+                {formatPeriod(
+                  member.membership_start_date,
+                  summary?.coverage_end ?? member.membership_expiry_date,
+                  "→",
+                )}
               </p>
             </div>
 
@@ -339,7 +343,41 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
                 Last Payment Date
               </span>
               <p className="mt-1 font-medium text-text-primary">
-                {formatDate(lastPayment?.payment_date)}
+                {formatDate(summary?.last_payment_date ?? lastPayment?.payment_date)}
+              </p>
+            </div>
+
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                Days Since Last Payment
+              </span>
+              <p className="mt-1 font-medium text-text-primary">
+                {summary?.days_since_last_payment != null
+                  ? `${summary.days_since_last_payment} days`
+                  : "—"}
+              </p>
+            </div>
+
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                Days Left
+              </span>
+              <p
+                className={`mt-1 font-semibold ${
+                  summary?.days_left == null
+                    ? "text-text-primary"
+                    : summary.days_left < 0
+                      ? "text-red-600"
+                      : summary.days_left <= 7
+                        ? "text-amber-600"
+                        : "text-emerald-700"
+                }`}
+              >
+                {summary?.days_left != null
+                  ? summary.days_left < 0
+                    ? `Expired ${Math.abs(summary.days_left)}d ago`
+                    : `${summary.days_left} days`
+                  : "—"}
               </p>
             </div>
 

@@ -397,6 +397,7 @@ pub fn get_payment_summary(
     let has_open_membership =
         crate::repositories::billing_repository::get_open_membership(conn, member_id)?.is_some();
     let today = crate::utils::dates::today_iso();
+    let postpaid = crate::services::billing_service::is_postpaid(conn);
     let (back_due, current_month_fee, bills) = if !has_open_membership {
         let member = member_repository::get_operational_by_id(conn, member_id)?
             .ok_or_else(|| AppError::NotFoundError(format!("Member '{member_id}' not found")))?;
@@ -423,7 +424,11 @@ pub fn get_payment_summary(
         while cursor <= today_date {
             let following = cursor + Duration::days(cycle_days);
             let period_end = following - Duration::days(1);
-            let is_current = today_date < following;
+            let is_current = if postpaid {
+                today_date < period_end
+            } else {
+                today_date < following
+            };
             let status = if is_current { "CURRENT" } else { "DUE" };
             let period_key = crate::services::billing_service::cycle_key(cursor);
             let bill = crate::dto::billing::MonthlyBillResponse {
@@ -433,12 +438,17 @@ pub fn get_payment_summary(
                 billing_period: period_key,
                 period_start: cursor.format("%Y-%m-%d").to_string(),
                 period_end: period_end.format("%Y-%m-%d").to_string(),
-                due_date: cursor.format("%Y-%m-%d").to_string(),
+                due_date: if postpaid {
+                    period_end.format("%Y-%m-%d").to_string()
+                } else {
+                    cursor.format("%Y-%m-%d").to_string()
+                },
                 expected_amount: plan.price,
                 paid_amount: 0,
                 discount_amount: 0,
                 remaining_amount: plan.price,
                 status: status.to_string(),
+                coverage_kind: "cycle".to_string(),
             };
             if is_current {
                 current_fee += plan.price;
@@ -458,7 +468,13 @@ pub fn get_payment_summary(
         .find(|b| b.period_start <= today && b.period_end >= today)
         .map(|b| b.paid_amount)
         .unwrap_or(0);
-    let outstanding = back_due + current_month_fee;
+    let outstanding = if has_open_membership && postpaid {
+        billing.total_outstanding
+    } else if postpaid {
+        back_due
+    } else {
+        back_due + current_month_fee
+    };
 
     Ok(PaymentSummary {
         plan_price: if has_open_membership {
@@ -476,9 +492,19 @@ pub fn get_payment_summary(
         } else {
             bills.first().map(|b| b.period_start.clone())
         },
-        membership_expiry_date: None,
+        membership_expiry_date: billing.paid_through.clone(),
         previous_dues: back_due,
         current_month_fee,
+        paid_through: billing.paid_through.clone(),
+        coverage_end: billing.coverage_end.clone(),
+        last_payment_date: billing.last_payment_date.clone(),
+        days_since_last_payment: billing.days_since_last_payment,
+        days_left: billing.days_left,
+        billing_timing: if postpaid {
+            "postpaid".to_string()
+        } else {
+            "prepaid".to_string()
+        },
         bills,
     })
 }
@@ -661,6 +687,13 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         migrations::run_migrations(&mut conn).unwrap();
+        crate::repositories::settings_repository::save_billing_settings(
+            &conn,
+            &crate::repositories::settings_repository::BillingSettings {
+                timing: "prepaid".into(),
+            },
+        )
+        .unwrap();
         conn
     }
 

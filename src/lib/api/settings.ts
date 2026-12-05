@@ -53,11 +53,16 @@ export interface BackupSettings {
   keep_count: number;
 }
 
+export interface BillingSettings {
+  timing: "prepaid" | "postpaid";
+}
+
 export interface AllSettings {
   gym: GymSettings;
   receipt: ReceiptSettings;
   print: PrintSettings;
   backup: BackupSettings;
+  billing: BillingSettings;
 }
 
 export interface MemberFormSettings {
@@ -106,6 +111,14 @@ export async function savePrintSettings(print: PrintSettings): Promise<void> {
 
 export async function saveBackupSettings(backup: BackupSettings): Promise<void> {
   return invokeCommand<void>("save_backup_settings", { backup });
+}
+
+export async function getBillingSettings(): Promise<BillingSettings> {
+  return invokeCommand<BillingSettings>("get_billing_settings");
+}
+
+export async function saveBillingSettings(settings: BillingSettings): Promise<void> {
+  return invokeCommand<void>("save_billing_settings", { settings });
 }
 
 export async function selectBackupFolder(): Promise<string | null> {

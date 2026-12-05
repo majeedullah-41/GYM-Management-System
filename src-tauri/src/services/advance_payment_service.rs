@@ -190,9 +190,9 @@ pub fn create(
     let future_bills =
         billing_service::generate_future_bills(&tx, &request.member_id, &from_date, request.period_count)?;
 
-    // FIFO targets now include the freshly created future bills, so the
-    // allocation fills upcoming periods oldest-first.
-    let targets = billing_repository::list_outstanding_bills(&tx, &request.member_id)?;
+    // Only the freshly created future bills are pre-paid; any older balance
+    // belongs to a separate settlement.
+    let targets: Vec<crate::models::MonthlyBill> = future_bills.clone();
     let ledger_due: i64 = targets
         .iter()
         .map(|b| (b.expected_amount - b.paid_amount - b.discount_amount).max(0))
@@ -282,6 +282,13 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         migrations::run_migrations(&mut conn).unwrap();
+        crate::repositories::settings_repository::save_billing_settings(
+            &conn,
+            &crate::repositories::settings_repository::BillingSettings {
+                timing: "prepaid".into(),
+            },
+        )
+        .unwrap();
         conn
     }
 

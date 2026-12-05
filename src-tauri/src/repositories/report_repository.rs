@@ -256,8 +256,6 @@ pub fn expense_report(
 }
 
 pub fn member_report(conn: &Connection) -> Result<MemberReportResponse, AppError> {
-    let today = crate::utils::dates::today_iso();
-
     let total_members: i64 = conn.query_row(
         "SELECT COUNT(*) FROM members WHERE is_archived = 0 AND deleted_at IS NULL",
         [],
@@ -278,23 +276,15 @@ pub fn member_report(conn: &Connection) -> Result<MemberReportResponse, AppError
 
     for member in &all_members {
         let billing = crate::services::billing_service::get_billing_summary(conn, &member.id)?;
-        if billing.membership_status.as_deref() == Some("active") {
-            active_members += 1;
-            continue;
-        }
-        let membership =
-            crate::repositories::member_repository::get_latest_membership_info(conn, &member.id)?;
-        if let Some(ref expiry_str) = membership.2 {
-            if let Ok(expiry) = chrono::NaiveDate::parse_from_str(expiry_str, "%Y-%m-%d") {
-                let today_date = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap();
-                if expiry < today_date {
-                    expired_members += 1;
-                } else if expiry <= today_date + chrono::Duration::days(7) {
-                    expiring_soon += 1;
-                } else {
-                    active_members += 1;
-                }
-            }
+        let status = crate::services::member_service::status_from_billing(
+            billing.coverage_end.as_deref(),
+            billing.membership_status.as_deref(),
+        );
+        match status.as_deref() {
+            Some("active") => active_members += 1,
+            Some("expiring") => expiring_soon += 1,
+            Some("expired") => expired_members += 1,
+            _ => {}
         }
     }
 
@@ -310,9 +300,6 @@ pub fn member_report(conn: &Connection) -> Result<MemberReportResponse, AppError
 pub fn membership_status_report(
     conn: &Connection,
 ) -> Result<MembershipStatusReportResponse, AppError> {
-    let today = crate::utils::dates::today_iso();
-    let today_date = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d").unwrap();
-
     let all_members = crate::repositories::member_repository::list(conn, "", false)?;
 
     let mut active = Vec::new();
@@ -321,38 +308,24 @@ pub fn membership_status_report(
 
     for member in &all_members {
         let billing = crate::services::billing_service::get_billing_summary(conn, &member.id)?;
-        let membership =
-            crate::repositories::member_repository::get_latest_membership_info(conn, &member.id)?;
+        let status = crate::services::member_service::status_from_billing(
+            billing.coverage_end.as_deref(),
+            billing.membership_status.as_deref(),
+        );
 
-        let plan_name: Option<String> = membership.0;
-        let expiry_date: Option<String> = membership.2.clone();
+        let row = MemberStatusRow {
+            member_number: member.member_number.clone(),
+            full_name: member.full_name.clone(),
+            phone: member.phone.clone(),
+            plan_name: billing.plan_name.clone(),
+            expiry_date: billing.coverage_end.clone(),
+        };
 
-        if billing.membership_status.as_deref() == Some("active") {
-            active.push(MemberStatusRow {
-                member_number: member.member_number.clone(),
-                full_name: member.full_name.clone(),
-                phone: member.phone.clone(),
-                plan_name: billing.plan_name,
-                expiry_date: None,
-            });
-        } else if let Some(ref expiry_str) = expiry_date {
-            if let Ok(expiry) = chrono::NaiveDate::parse_from_str(expiry_str, "%Y-%m-%d") {
-                let row = MemberStatusRow {
-                    member_number: member.member_number.clone(),
-                    full_name: member.full_name.clone(),
-                    phone: member.phone.clone(),
-                    plan_name: plan_name.clone(),
-                    expiry_date: expiry_date.clone(),
-                };
-
-                if expiry < today_date {
-                    expired.push(row);
-                } else if expiry <= today_date + chrono::Duration::days(7) {
-                    expiring_soon.push(row);
-                } else {
-                    active.push(row);
-                }
-            }
+        match status.as_deref() {
+            Some("active") => active.push(row),
+            Some("expiring") => expiring_soon.push(row),
+            Some("expired") => expired.push(row),
+            _ => {}
         }
     }
 
