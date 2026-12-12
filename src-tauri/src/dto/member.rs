@@ -14,6 +14,8 @@ pub struct CreateMemberRequest {
     pub blood_group: Option<String>,
     pub notes: Option<String>,
     pub admission_date: Option<String>,
+    #[serde(default)]
+    pub admission_fee: Option<i64>,
     pub membership_plan_id: Option<String>,
     pub monthly_fee: Option<i64>,
 }
@@ -30,6 +32,8 @@ pub struct UpdateMemberRequest {
     pub blood_group: Option<String>,
     pub notes: Option<String>,
     pub admission_date: Option<String>,
+    #[serde(default)]
+    pub admission_fee: Option<i64>,
     pub membership_plan_id: Option<String>,
     pub monthly_fee: Option<i64>,
 }
@@ -49,6 +53,7 @@ pub struct MemberResponse {
     pub notes: Option<String>,
     pub is_archived: bool,
     pub admission_date: Option<String>,
+    pub admission_fee: Option<i64>,
     pub membership_plan_id: Option<String>,
     pub membership_plan_name: Option<String>,
     pub membership_start_date: Option<String>,
@@ -57,6 +62,7 @@ pub struct MemberResponse {
     pub monthly_fee: Option<i64>,
     pub outstanding_balance: i64,
     pub days_since_last_payment: Option<i64>,
+    pub days_left: Option<i64>,
     pub is_paid: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -79,6 +85,7 @@ impl MemberResponse {
             notes: member.notes.clone(),
             is_archived: member.is_archived,
             admission_date: member.admission_date.clone(),
+            admission_fee: member.admission_fee,
             membership_plan_id: member.membership_plan_id.clone(),
             membership_plan_name: membership.plan_name.map(|v| capitalize_name(&v)),
             membership_start_date: membership.start_date,
@@ -87,6 +94,7 @@ impl MemberResponse {
             monthly_fee: membership.monthly_fee,
             outstanding_balance: membership.outstanding_balance,
             days_since_last_payment: membership.days_since_last_payment,
+            days_left: membership.days_left,
             is_paid: membership.outstanding_balance <= 0,
             created_at: member.created_at,
             updated_at: member.updated_at,
@@ -103,4 +111,5 @@ pub struct MembershipInfo {
     pub monthly_fee: Option<i64>,
     pub outstanding_balance: i64,
     pub days_since_last_payment: Option<i64>,
+    pub days_left: Option<i64>,
 }

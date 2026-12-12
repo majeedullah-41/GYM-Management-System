@@ -14,6 +14,7 @@ export interface MemberResponse {
   notes: string | null;
   is_archived: boolean;
   admission_date: string | null;
+  admission_fee: number | null;
   membership_plan_id: string | null;
   membership_plan_name: string | null;
   membership_start_date: string | null;
@@ -22,6 +23,7 @@ export interface MemberResponse {
   monthly_fee: number | null;
   outstanding_balance: number;
   days_since_last_payment: number | null;
+  days_left: number | null;
   is_paid: boolean;
   created_at: string;
   updated_at: string;
@@ -38,6 +40,7 @@ export interface CreateMemberRequest {
   blood_group: string | null;
   notes: string | null;
   admission_date?: string | null;
+  admission_fee?: number | null;
   membership_plan_id?: string | null;
   monthly_fee?: number | null;
 }
@@ -53,6 +56,7 @@ export interface UpdateMemberRequest {
   blood_group: string | null;
   notes: string | null;
   admission_date?: string | null;
+  admission_fee?: number | null;
   membership_plan_id?: string | null;
   monthly_fee?: number | null;
 }

@@ -26,6 +26,8 @@ pub struct ReportRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct FinancialReportResponse {
     pub total_revenue: i64,
+    pub admission_fee_revenue: i64,
+    pub admission_fee_count: i64,
     pub total_expenses: i64,
     pub net_income: i64,
     pub payment_count: i64,

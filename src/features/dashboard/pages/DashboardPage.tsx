@@ -161,8 +161,10 @@ function MonthlyFinancialCard({
   hidden?: boolean;
 }) {
   const suppSales = summary.month_supplement_sales ?? 0;
+  const admRevenue = summary.month_admission_revenue ?? 0;
   const values = [
     summary.month_revenue,
+    admRevenue,
     suppSales,
     summary.month_expenses,
     Math.abs(summary.month_net_income),
@@ -174,6 +176,12 @@ function MonthlyFinancialCard({
       value: summary.month_revenue,
       width: (summary.month_revenue / maximum) * 100,
       color: "bg-emerald-600",
+    },
+    {
+      label: "Admission Fees",
+      value: admRevenue,
+      width: (admRevenue / maximum) * 100,
+      color: "bg-indigo-500",
     },
     {
       label: "Supplement Sales",
@@ -498,10 +506,17 @@ function DashboardSkeleton() {
           <div className="h-3 w-36 animate-pulse rounded bg-gray-200" />
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        {Array.from({ length: 8 }).map((_, index) => (
-          <StatCardSkeleton key={index} />
-        ))}
+      <div className="space-y-3">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+          {Array.from({ length: 5 }).map((_, index) => (
+            <StatCardSkeleton key={`row1-${index}`} />
+          ))}
+        </div>
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {Array.from({ length: 4 }).map((_, index) => (
+            <StatCardSkeleton key={`row2-${index}`} />
+          ))}
+        </div>
       </div>
       <div className="grid gap-5 xl:grid-cols-[minmax(0,2fr)_minmax(320px,1fr)]">
         <div className="h-96 animate-pulse rounded-lg bg-gray-100" />
@@ -581,101 +596,127 @@ export function DashboardPage({ user }: DashboardPageProps = {}) {
         </div>
       </div>
 
-      {/* Primary KPI Grid (8 Cards: 4 Membership/Finance + 4 Supplements/Inventory) */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatCard
-          icon={Users}
-          label="Total Members"
-          value={summary.total_members}
-          helper={`${summary.active_members} active members`}
-          iconClass="bg-emerald-100 text-emerald-700"
-          surfaceClass="bg-gradient-to-br from-emerald-50 to-white"
-          hidden={hidden}
-          onClick={() => navigateTo("members")}
-        />
-        <StatCard
-          icon={UserCheck}
-          label="Active Members"
-          value={summary.active_members}
-          helper={`${summary.expiring_soon} expiring soon`}
-          iconClass="bg-blue-100 text-blue-600"
-          surfaceClass="bg-gradient-to-br from-blue-50 to-white"
-          hidden={hidden}
-          onClick={() => navigateTo("members")}
-        />
-        <StatCard
-          icon={TrendingUp}
-          label="Monthly Revenue"
-          value={formatCurrency(summary.month_revenue)}
-          helper="Membership fees this month"
-          iconClass="bg-amber-100 text-amber-600"
-          surfaceClass="bg-gradient-to-br from-amber-50 to-white"
-          hidden={hidden}
-          onClick={() => navigateTo("payments")}
-        />
-        <StatCard
-          icon={Wallet}
-          label="Member Dues"
-          value={formatCurrency(summary.total_outstanding)}
-          helper="Unpaid member balance"
-          iconClass="bg-violet-100 text-violet-600"
-          surfaceClass="bg-gradient-to-br from-violet-50 to-white"
-          hidden={hidden}
-          onClick={() => navigateTo("members")}
-        />
+      {/* Primary KPI Grid (2 full-width rows: 5 Membership/Finance + 4 Supplements/Inventory) */}
+      <div className="space-y-3">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+          <StatCard
+            icon={Users}
+            label="Total Members"
+            value={summary.total_members}
+            helper={`${summary.active_members} active members`}
+            iconClass="bg-emerald-100 text-emerald-700"
+            surfaceClass="bg-gradient-to-br from-emerald-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("members")}
+          />
+          <StatCard
+            icon={UserRoundPlus}
+            label="New Members"
+            value={summary.month_new_admissions ?? 0}
+            helper={
+              (summary.month_admission_revenue ?? 0) > 0
+                ? hidden
+                  ? "New admissions this month"
+                  : `Admission fees this month: ${formatCurrency(summary.month_admission_revenue)}`
+                : "New admissions this month"
+            }
+            iconClass="bg-indigo-100 text-indigo-700"
+            surfaceClass="bg-gradient-to-br from-indigo-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("members")}
+          />
+          <StatCard
+            icon={UserCheck}
+            label="Active Members"
+            value={summary.active_members}
+            helper={`${summary.expiring_soon} expiring soon`}
+            iconClass="bg-blue-100 text-blue-600"
+            surfaceClass="bg-gradient-to-br from-blue-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("members")}
+          />
+          <StatCard
+            icon={TrendingUp}
+            label="Monthly Revenue"
+            value={formatCurrency(summary.month_revenue + (summary.month_admission_revenue ?? 0))}
+            helper={
+              (summary.month_admission_revenue ?? 0) > 0
+                ? hidden
+                  ? "Membership + admission fees"
+                  : `Incl. ${formatCurrency(summary.month_admission_revenue)} admission fees`
+                : "Membership fees this month"
+            }
+            iconClass="bg-amber-100 text-amber-600"
+            surfaceClass="bg-gradient-to-br from-amber-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("payments")}
+          />
+          <StatCard
+            icon={Wallet}
+            label="Member Dues"
+            value={formatCurrency(summary.total_outstanding)}
+            helper="Unpaid member balance"
+            iconClass="bg-violet-100 text-violet-600"
+            surfaceClass="bg-gradient-to-br from-violet-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("members")}
+          />
+        </div>
 
-        <StatCard
-          icon={ShoppingBag}
-          label="Supplement Sales"
-          value={formatCurrency(summary.month_supplement_sales ?? 0)}
-          helper={
-            hidden
-              ? "This month POS sales"
-              : `Profit: ${formatCurrency(summary.month_supplement_profit ?? 0)}`
-          }
-          iconClass="bg-teal-100 text-teal-700"
-          surfaceClass="bg-gradient-to-br from-teal-50 to-white"
-          hidden={hidden}
-          onClick={() => navigateTo("supplements")}
-        />
-        <StatCard
-          icon={Truck}
-          label="Supplier Dues"
-          value={formatCurrency(summary.total_supplier_dues ?? 0)}
-          helper={`${summary.suppliers_with_dues ?? 0} supplier(s) pending`}
-          iconClass="bg-orange-100 text-orange-600"
-          surfaceClass="bg-gradient-to-br from-orange-50 to-white"
-          hidden={hidden}
-          onClick={() => navigateTo("supplements")}
-        />
-        <StatCard
-          icon={TrendingDown}
-          label="Monthly Expenses"
-          value={formatCurrency(summary.month_expenses)}
-          helper="Includes supplier payments"
-          iconClass="bg-red-100 text-red-600"
-          surfaceClass="bg-gradient-to-br from-red-50 to-white"
-          hidden={hidden}
-          onClick={() => navigateTo("finances")}
-        />
-        <StatCard
-          icon={Package}
-          label="Stock Alerts"
-          value={stockAlertTotal}
-          helper={`${summary.out_of_stock_count ?? 0} out · ${summary.low_stock_count ?? 0} low stock`}
-          iconClass={
-            stockAlertTotal > 0
-              ? "bg-amber-100 text-amber-700"
-              : "bg-emerald-100 text-emerald-700"
-          }
-          surfaceClass={
-            stockAlertTotal > 0
-              ? "bg-gradient-to-br from-amber-50 to-white"
-              : "bg-gradient-to-br from-emerald-50 to-white"
-          }
-          hidden={hidden}
-          onClick={() => navigateTo("inventory")}
-        />
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <StatCard
+            icon={ShoppingBag}
+            label="Supplement Sales"
+            value={formatCurrency(summary.month_supplement_sales ?? 0)}
+            helper={
+              hidden
+                ? "This month POS sales"
+                : `Profit: ${formatCurrency(summary.month_supplement_profit ?? 0)}`
+            }
+            iconClass="bg-teal-100 text-teal-700"
+            surfaceClass="bg-gradient-to-br from-teal-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("supplements")}
+          />
+          <StatCard
+            icon={Truck}
+            label="Supplier Dues"
+            value={formatCurrency(summary.total_supplier_dues ?? 0)}
+            helper={`${summary.suppliers_with_dues ?? 0} supplier(s) pending`}
+            iconClass="bg-orange-100 text-orange-600"
+            surfaceClass="bg-gradient-to-br from-orange-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("supplements")}
+          />
+          <StatCard
+            icon={TrendingDown}
+            label="Monthly Expenses"
+            value={formatCurrency(summary.month_expenses)}
+            helper="Includes supplier payments"
+            iconClass="bg-red-100 text-red-600"
+            surfaceClass="bg-gradient-to-br from-red-50 to-white"
+            hidden={hidden}
+            onClick={() => navigateTo("finances")}
+          />
+          <StatCard
+            icon={Package}
+            label="Stock Alerts"
+            value={stockAlertTotal}
+            helper={`${summary.out_of_stock_count ?? 0} out · ${summary.low_stock_count ?? 0} low stock`}
+            iconClass={
+              stockAlertTotal > 0
+                ? "bg-amber-100 text-amber-700"
+                : "bg-emerald-100 text-emerald-700"
+            }
+            surfaceClass={
+              stockAlertTotal > 0
+                ? "bg-gradient-to-br from-amber-50 to-white"
+                : "bg-gradient-to-br from-emerald-50 to-white"
+            }
+            hidden={hidden}
+            onClick={() => navigateTo("inventory")}
+          />
+        </div>
       </div>
 
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,5fr)_minmax(320px,3fr)]">

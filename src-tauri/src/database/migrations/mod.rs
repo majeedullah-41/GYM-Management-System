@@ -106,6 +106,11 @@ Migration {
             sql: include_str!("019_dynamic_coverage.sql"),
             with_foreign_keys_off: true,
         },
+        Migration {
+            id: "020_idempotency_fingerprint",
+            sql: include_str!("020_idempotency_fingerprint.sql"),
+            with_foreign_keys_off: false,
+        },
     ]
 }
 

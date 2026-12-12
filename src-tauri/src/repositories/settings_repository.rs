@@ -99,7 +99,7 @@ pub struct AllSettings {
 
 pub const MEMBER_FORM_REQUIRED_FIELD: &str = "full_name";
 
-const DEFAULT_MEMBER_FORM_FIELDS: [&str; 10] = [
+const DEFAULT_MEMBER_FORM_FIELDS: [&str; 11] = [
     "full_name",
     "father_name",
     "phone",
@@ -107,6 +107,7 @@ const DEFAULT_MEMBER_FORM_FIELDS: [&str; 10] = [
     "address",
     "date_of_birth",
     "admission_date",
+    "admission_fee",
     "gender",
     "blood_group",
     "membership_plan_id",

@@ -53,7 +53,12 @@ const STATUS_OPTIONS = [
 
 function getDateRange(preset: string): { from: string; to: string } | null {
   const now = new Date();
-  const fmt = (d: Date) => d.toISOString().split("T")[0];
+  const fmt = (d: Date) => {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  };
 
   switch (preset) {
     case "today":

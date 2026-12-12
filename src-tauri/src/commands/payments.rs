@@ -82,10 +82,11 @@ pub async fn get_payment_summary(
     state: State<'_, Database>,
     member_id: String,
     plan_id: String,
+    payment_date: Option<String>,
 ) -> Result<PaymentSummary, AppError> {
     let conn = state.inner().clone_conn();
     run_db(conn, move |c| {
-        payment_service::get_payment_summary(c, &member_id, &plan_id)
+        payment_service::get_payment_summary_for_date(c, &member_id, &plan_id, payment_date.as_deref())
     })
     .await
 }

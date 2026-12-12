@@ -28,6 +28,8 @@ interface MemberFormFieldsProps {
   addressSuggestions?: string[];
   rows?: MemberFieldKey[][];
   disabled?: boolean;
+  requirePlan?: boolean;
+  lockAdmissionFee?: boolean;
 }
 
 export function MemberFormFields({
@@ -39,9 +41,11 @@ export function MemberFormFields({
   addressSuggestions = [],
   rows = DEFAULT_ROWS,
   disabled = false,
+  requirePlan = false,
+  lockAdmissionFee = false,
 }: MemberFormFieldsProps) {
   const planOptions = [
-    { value: "", label: "Select a plan (optional)..." },
+    { value: "", label: requirePlan ? "Select a plan..." : "Select a plan (optional)..." },
     ...plans.map((p) => ({
       value: p.id,
       label: `${p.name} — ${formatCurrency(p.price)} (${p.duration_days} days)`,
@@ -68,6 +72,8 @@ export function MemberFormFields({
                 addressSuggestions={addressSuggestions}
                 disabled={disabled}
                 fullWidth={!twoColumns}
+                requirePlan={requirePlan}
+                lockAdmissionFee={lockAdmissionFee}
               />
             ))}
           </div>
@@ -116,7 +122,7 @@ const DEFAULT_ROWS: MemberFieldKey[][] = [
   ["father_name", "phone"],
   ["cnic", "gender"],
   ["date_of_birth"],
-  ["admission_date"],
+  ["admission_date", "admission_fee"],
   ["blood_group"],
   ["address"],
   ["notes"],
@@ -132,6 +138,8 @@ function FieldControl({
   addressSuggestions,
   disabled,
   fullWidth,
+  requirePlan,
+  lockAdmissionFee,
 }: {
   fieldKey: MemberFieldKey;
   formData: FormData;
@@ -141,6 +149,8 @@ function FieldControl({
   addressSuggestions: string[];
   disabled: boolean;
   fullWidth: boolean;
+  requirePlan: boolean;
+  lockAdmissionFee: boolean;
 }) {
   const className = fullWidth ? "col-span-2" : undefined;
   const set = (value: string) => onChange(fieldKey, value);
@@ -231,6 +241,21 @@ function FieldControl({
           className={className}
         />
       );
+    case "admission_fee":
+      return (
+        <Input
+          label="Admission Fee (PKR)"
+          type="number"
+          min={0}
+          step={1}
+          placeholder="Optional (separate from monthly fee)"
+          value={formData.admission_fee}
+          onChange={(e) => set(e.target.value)}
+          error={error}
+          disabled={disabled || lockAdmissionFee}
+          className={className}
+        />
+      );
     case "blood_group":
       return (
         <Select
@@ -270,9 +295,10 @@ function FieldControl({
     case "membership_plan_id":
       return (
         <Select
-          label="Membership Plan"
+          label={requirePlan ? "Membership Plan *" : "Membership Plan"}
           value={formData.membership_plan_id}
           onChange={(e) => set(e.target.value)}
+          error={error}
           disabled={disabled}
           options={plans}
           className={className}

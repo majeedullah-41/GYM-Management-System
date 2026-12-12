@@ -9,6 +9,16 @@ use crate::models::Member;
 use crate::repositories::{member_repository, membership_plan_repository};
 use crate::utils::dates::now_iso8601;
 
+fn normalize_admission_fee(value: Option<i64>) -> Result<Option<i64>, AppError> {
+    match value {
+        Some(v) if v < 0 => Err(AppError::ValidationError(
+            "Admission fee cannot be negative".into(),
+        )),
+        Some(0) | None => Ok(None),
+        Some(v) => Ok(Some(v)),
+    }
+}
+
 pub fn create_member(
     conn: &Connection,
     request: CreateMemberRequest,
@@ -68,7 +78,7 @@ pub fn create_member(
             .notes
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
-        admission_fee: None,
+        admission_fee: normalize_admission_fee(request.admission_fee)?,
         admission_date: Some(default_admission_date(request.admission_date.as_deref())?),
         membership_plan_id: request.membership_plan_id,
         is_archived: false,
@@ -187,8 +197,21 @@ pub fn update_member(
         .notes
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    member.admission_fee = None;
-    member.admission_date = match request
+    // Omitting admission_fee on update preserves any existing fee so unrelated edits succeed;
+    // explicitly changing or clearing a collected fee is rejected.
+    let next_admission_fee = match request.admission_fee {
+        None => member.admission_fee,
+        Some(_) => {
+            let normalized = normalize_admission_fee(request.admission_fee)?;
+            if member.admission_fee.is_some() && normalized != member.admission_fee {
+                return Err(AppError::ValidationError(
+                    "Collected admission fee cannot be changed after registration".into(),
+                ));
+            }
+            normalized
+        }
+    };
+    let next_admission_date = match request
         .admission_date
         .as_deref()
         .map(str::trim)
@@ -197,6 +220,13 @@ pub fn update_member(
         Some(value) => Some(default_admission_date(Some(value))?),
         None => member.admission_date.clone(),
     };
+    if member.admission_fee.is_some() && next_admission_date != member.admission_date {
+        return Err(AppError::ValidationError(
+            "Admission date cannot be changed after an admission fee has been collected".into(),
+        ));
+    }
+    member.admission_fee = next_admission_fee;
+    member.admission_date = next_admission_date;
     let old_plan_id = member.membership_plan_id.clone();
     member.membership_plan_id = request.membership_plan_id.clone();
     member.updated_at = now_iso8601();
@@ -496,6 +526,7 @@ fn get_membership_info(conn: &Connection, member_id: &str) -> Result<MembershipI
         monthly_fee: (billing.monthly_fee > 0).then_some(billing.monthly_fee),
         outstanding_balance: outstanding,
         days_since_last_payment: billing.days_since_last_payment,
+        days_left: billing.days_left,
     })
 }
 
@@ -561,6 +592,7 @@ mod tests {
             blood_group: None,
             notes: None,
             admission_date: None,
+            admission_fee: None,
             membership_plan_id: None,
             monthly_fee: None,
         }
@@ -727,6 +759,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some("2026-02-30".to_string()),
+            admission_fee: None,
                 ..valid_request("Ahmad")
             },
         );
@@ -741,6 +774,7 @@ mod tests {
                 &conn,
                 CreateMemberRequest {
                     admission_date: Some(bad.to_string()),
+            admission_fee: None,
                     ..valid_request("Ahmad")
                 },
             );
@@ -759,6 +793,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some(admission.clone()),
+            admission_fee: None,
                 membership_plan_id: Some("plan-backfill".to_string()),
                 ..valid_request("Ahmad")
             },
@@ -794,6 +829,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some(admission.clone()),
+            admission_fee: None,
                 membership_plan_id: None,
                 ..valid_request("Bilal")
             },
@@ -815,6 +851,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: Some(admission.clone()),
+            admission_fee: None,
                 membership_plan_id: Some("plan-update-assign".to_string()),
                 monthly_fee: None,
             },
@@ -852,6 +889,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some(today),
+            admission_fee: None,
                 membership_plan_id: Some("plan-date-change".to_string()),
                 ..valid_request("Bilal")
             },
@@ -874,6 +912,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: Some(earlier_admission.clone()),
+            admission_fee: None,
                 membership_plan_id: Some("plan-date-change".to_string()),
                 monthly_fee: None,
             },
@@ -907,6 +946,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some(admission.clone()),
+            admission_fee: None,
                 membership_plan_id: Some("plan-custom-fee".to_string()),
                 monthly_fee: Some(800),
                 ..valid_request("Ahmad")
@@ -937,6 +977,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some("2020-01-01".to_string()),
+            admission_fee: None,
                 membership_plan_id: Some("plan-default-fee".to_string()),
                 ..valid_request("Ahmad")
             },
@@ -962,6 +1003,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some(admission),
+            admission_fee: None,
                 membership_plan_id: Some("plan-fee-update".to_string()),
                 monthly_fee: Some(800),
                 ..valid_request("Ahmad")
@@ -1005,6 +1047,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: None,
+            admission_fee: None,
                 membership_plan_id: Some("plan-fee-update".to_string()),
                 monthly_fee: Some(1200),
             },
@@ -1037,6 +1080,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some("2026-01-01".to_string()),
+            admission_fee: None,
                 membership_plan_id: Some("plan-reactivate".to_string()),
                 monthly_fee: Some(800),
                 ..valid_request("Ahmad")
@@ -1091,6 +1135,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: Some("2026-02-30".to_string()),
+            admission_fee: None,
                 membership_plan_id: None,
                 monthly_fee: None,
             },
@@ -1105,6 +1150,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some("2025-01-15".to_string()),
+            admission_fee: None,
                 ..valid_request("Ahmad")
             },
         )
@@ -1119,6 +1165,7 @@ mod tests {
             &conn,
             CreateMemberRequest {
                 admission_date: Some("2025-01-15".to_string()),
+            admission_fee: None,
                 ..valid_request("Ahmad")
             },
         )
@@ -1137,6 +1184,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: Some("2026-02-20".to_string()),
+            admission_fee: None,
                 membership_plan_id: None,
                 monthly_fee: None,
             },
@@ -1191,6 +1239,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: None,
+            admission_fee: None,
                 membership_plan_id: None,
                 monthly_fee: None,
             },
@@ -1420,6 +1469,7 @@ mod tests {
                 address: None,
                 date_of_birth: None,
                 admission_date: None,
+            admission_fee: None,
                 gender: None,
                 blood_group: None,
                 notes: None,
@@ -1475,6 +1525,7 @@ mod tests {
                 address: None,
                 date_of_birth: None,
                 admission_date: None,
+            admission_fee: None,
                 gender: None,
                 blood_group: None,
                 notes: None,
@@ -1489,5 +1540,36 @@ mod tests {
             crate::repositories::billing_repository::get_open_membership(&conn, &created.id)
                 .unwrap();
         assert!(open_m_after.is_none());
+    }
+
+    #[test]
+    fn should_store_optional_admission_fee_independently_of_monthly_fee() {
+        let conn = test_db();
+        let plan_id = "plan-adm-test".to_string();
+        insert_active_plan(&conn, &plan_id, "Monthly");
+
+        let mut req = valid_request("New Admission Member");
+        req.membership_plan_id = Some(plan_id.clone());
+        req.monthly_fee = Some(2000);
+        req.admission_fee = Some(1500);
+        let created = create_member(&conn, req).unwrap();
+
+        assert_eq!(created.admission_fee, Some(1500));
+        assert_eq!(created.monthly_fee, Some(2000));
+        // Admission fee has nothing to do with monthly bills / outstanding dues.
+        assert_eq!(created.outstanding_balance, 2000);
+
+        // Zero admission fee normalizes to None; negative is rejected.
+        let mut zero_req = valid_request("No Fee Member");
+        zero_req.admission_fee = Some(0);
+        let zero_member = create_member(&conn, zero_req).unwrap();
+        assert_eq!(zero_member.admission_fee, None);
+
+        let mut neg_req = valid_request("Negative Fee");
+        neg_req.admission_fee = Some(-100);
+        assert!(matches!(
+            create_member(&conn, neg_req),
+            Err(AppError::ValidationError(_))
+        ));
     }
 }

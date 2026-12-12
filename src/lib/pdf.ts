@@ -109,6 +109,12 @@ export async function renderReportPdf(data: ReportPdfData): Promise<SavePdfResul
         color: EMERALD_TEXT,
       },
       {
+        label: "Admission Fees",
+        value: fmt(data.financial.admission_fee_revenue ?? 0),
+        helper: `${data.financial.admission_fee_count ?? 0} new admission(s)`,
+        color: BLUE_TEXT,
+      },
+      {
         label: "Total Expenses",
         value: fmt(data.financial.total_expenses),
         helper: `${data.financial.expense_count} expenses logged`,
@@ -146,6 +152,12 @@ export async function renderReportPdf(data: ReportPdfData): Promise<SavePdfResul
         value: fmt(data.financial.total_revenue),
         helper: `${data.financial.payment_count} payments collected`,
         color: EMERALD_TEXT,
+      },
+      {
+        label: "Admission Fees",
+        value: fmt(data.financial.admission_fee_revenue ?? 0),
+        helper: `${data.financial.admission_fee_count ?? 0} new admission(s)`,
+        color: BLUE_TEXT,
       },
       {
         label: "Total Payments Count",

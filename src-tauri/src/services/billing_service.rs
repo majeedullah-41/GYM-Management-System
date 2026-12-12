@@ -508,7 +508,7 @@ pub fn generate_future_bills(
 /// Computes the status a bill should carry given its cash paid and discount
 /// balances. A bill is PAID once cash + discount covers its expected amount.
 pub fn bill_status(
-    period_start: &str,
+    _period_start: &str,
     period_end: &str,
     paid: i64,
     discount: i64,
@@ -518,10 +518,10 @@ pub fn bill_status(
     if expected - paid - discount <= 0 {
         return "PAID";
     }
-    if paid > 0 {
+    if paid > 0 || discount > 0 {
         return "PARTIALLY_PAID";
     }
-    if period_start <= today && period_end >= today {
+    if period_end >= today {
         return "CURRENT";
     }
     "DUE"
@@ -660,6 +660,7 @@ pub fn get_billing_summary(
         membership_plan_id: membership.as_ref().map(|m| m.membership_plan_id.clone()),
         plan_name,
         monthly_fee: membership.as_ref().map(|m| m.agreed_fee).unwrap_or(0),
+        billing_cycle_days: membership.as_ref().map(|m| m.billing_cycle_days),
         enrollment_date: membership.as_ref().map(|m| m.enrollment_date.clone()),
         membership_status: membership.as_ref().map(|m| m.status.clone()),
         previous_dues,

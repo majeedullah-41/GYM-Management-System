@@ -12,18 +12,31 @@ pub fn financial_report(
     let mut pay_params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     let mut exp_where_clauses = Vec::new();
     let mut exp_params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    // Preserve historical collected admission fees even after permanent member deletion,
+    // matching the immutable revenue contract used for payments.
+    let mut adm_where_clauses = vec![
+        "admission_fee IS NOT NULL".to_string(),
+        "admission_fee > 0".to_string(),
+    ];
+    let mut adm_params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
     if let Some(ref df) = date_from {
         where_clauses.push("payment_date >= ?");
         pay_params.push(Box::new(df.clone()));
         exp_where_clauses.push("expense_date >= ?");
         exp_params.push(Box::new(df.clone()));
+        adm_where_clauses
+            .push("COALESCE(admission_date, date(created_at, 'localtime')) >= ?".to_string());
+        adm_params.push(Box::new(df.clone()));
     }
     if let Some(ref dt) = date_to {
         where_clauses.push("payment_date <= ?");
         pay_params.push(Box::new(dt.clone()));
         exp_where_clauses.push("expense_date <= ?");
         exp_params.push(Box::new(dt.clone()));
+        adm_where_clauses
+            .push("COALESCE(admission_date, date(created_at, 'localtime')) <= ?".to_string());
+        adm_params.push(Box::new(dt.clone()));
     }
 
     let pay_where = if where_clauses.is_empty() {
@@ -37,7 +50,7 @@ pub fn financial_report(
         format!("WHERE {}", exp_where_clauses.join(" AND "))
     };
 
-    let total_revenue: i64 = conn.query_row(
+    let payment_revenue: i64 = conn.query_row(
         &format!(
             "SELECT COALESCE(SUM(amount), 0) FROM payments {} {} is_voided=0",
             pay_where,
@@ -46,6 +59,17 @@ pub fn financial_report(
         rusqlite::params_from_iter(pay_params.iter().map(|p| p.as_ref())),
         |row| row.get(0),
     )?;
+
+    let (admission_fee_revenue, admission_fee_count): (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(admission_fee), 0), COUNT(*) FROM members WHERE {}",
+            adm_where_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(adm_params.iter().map(|p| p.as_ref())),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    let total_revenue = payment_revenue + admission_fee_revenue;
 
     let payment_count: i64 = conn.query_row(
         &format!(
@@ -106,6 +130,8 @@ pub fn financial_report(
 
     Ok(FinancialReportResponse {
         total_revenue,
+        admission_fee_revenue,
+        admission_fee_count,
         total_expenses,
         net_income: total_revenue - total_expenses,
         payment_count,

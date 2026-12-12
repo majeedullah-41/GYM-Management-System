@@ -135,7 +135,7 @@ pub fn list_member_bills(conn: &Connection, member_id: &str) -> Result<Vec<Month
     Ok(rows)
 }
 
-pub fn list_outstanding_bills(
+pub fn list_unpaid_bills(
     conn: &Connection,
     member_id: &str,
 ) -> Result<Vec<MonthlyBill>, AppError> {
@@ -148,6 +148,14 @@ pub fn list_outstanding_bills(
     let rows = stmt
         .query_map(params![member_id], row_to_bill)?
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_outstanding_bills(
+    conn: &Connection,
+    member_id: &str,
+) -> Result<Vec<MonthlyBill>, AppError> {
+    let rows = list_unpaid_bills(conn, member_id)?;
     let postpaid = crate::repositories::settings_repository::get_billing_settings(conn).timing
         == "postpaid";
     if postpaid {
@@ -235,6 +243,17 @@ pub fn set_bill_discount(
         params![bill_id, discount, status, now],
     )?;
     Ok(())
+}
+
+pub fn delete_unreferenced_custom_bill(conn: &Connection, bill_id: &str) -> Result<bool, AppError> {
+    let deleted = conn.execute(
+        "DELETE FROM monthly_membership_bills \
+         WHERE id = ?1 AND coverage_kind = 'custom' AND paid_amount = 0 AND discount_amount = 0 \
+           AND NOT EXISTS (SELECT 1 FROM payment_allocations WHERE monthly_bill_id = ?1) \
+           AND NOT EXISTS (SELECT 1 FROM payment_discounts WHERE monthly_bill_id = ?1)",
+        params![bill_id],
+    )?;
+    Ok(deleted > 0)
 }
 
 pub fn set_membership_fee(

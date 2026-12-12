@@ -26,6 +26,8 @@ export interface CategoryAmount {
 
 export interface FinancialReport {
   total_revenue: number;
+  admission_fee_revenue: number;
+  admission_fee_count: number;
   total_expenses: number;
   net_income: number;
   payment_count: number;

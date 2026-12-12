@@ -47,16 +47,31 @@ pub fn create(conn: &Connection, payment: &Payment) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn set_recurring_metadata(
+pub fn set_idempotency_metadata(
     conn: &Connection,
     payment_id: &str,
     idempotency_key: Option<&str>,
+    fingerprint: Option<&str>,
 ) -> Result<(), AppError> {
     conn.execute(
-        "UPDATE payments SET idempotency_key=?2 WHERE id=?1",
-        params![payment_id, idempotency_key],
+        "UPDATE payments SET idempotency_key=?2, idempotency_fingerprint=?3 WHERE id=?1",
+        params![payment_id, idempotency_key, fingerprint],
     )?;
     Ok(())
+}
+
+pub fn get_idempotency_fingerprint(
+    conn: &Connection,
+    payment_id: &str,
+) -> Result<Option<String>, AppError> {
+    conn.query_row(
+        "SELECT idempotency_fingerprint FROM payments WHERE id=?1",
+        params![payment_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|opt| opt.flatten())
+    .map_err(Into::into)
 }
 
 pub fn get_by_idempotency_key(conn: &Connection, key: &str) -> Result<Option<Payment>, AppError> {

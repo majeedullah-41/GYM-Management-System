@@ -137,6 +137,23 @@ pub fn preview(
     })
 }
 
+fn custom_payment_fingerprint(
+    request: &CreateCustomPaymentRequest,
+    from_str: &str,
+    to_str: &str,
+) -> String {
+    payment_service::hash_idempotency_fingerprint(&serde_json::json!({
+        "flow": "custom",
+        "member_id": request.member_id,
+        "membership_plan_id": request.membership_plan_id,
+        "from_date": from_str,
+        "to_date": to_str,
+        "payment_method": request.payment_method,
+        "payment_month": normalize_optional(request.payment_month.as_deref()).unwrap_or_default(),
+        "notes": normalize_optional(request.notes.as_deref()).unwrap_or_default(),
+    }))
+}
+
 pub fn create(
     conn: &Connection,
     request: CreateCustomPaymentRequest,
@@ -157,6 +174,7 @@ pub fn create(
     let payment_month = normalize_optional(request.payment_month.as_deref());
     let notes = normalize_optional(request.notes.as_deref());
 
+    let request_fingerprint = custom_payment_fingerprint(&request, &from_str, &to_str);
     if let Some(ref key) = request.idempotency_key {
         if key.trim().is_empty() {
             return Err(AppError::ValidationError(
@@ -164,14 +182,29 @@ pub fn create(
             ));
         }
         if let Some(existing) = payment_repository::get_by_idempotency_key(conn, key)? {
-            let same_request = existing.member_id == request.member_id
-                && existing.membership_plan_id == request.membership_plan_id
-                && existing.membership_start_date == from_str
-                && existing.membership_expiry_date == to_str
-                && existing.payment_method == request.payment_method
-                && existing.payment_date == payment_date
-                && same_optional(existing.payment_month.as_deref(), payment_month.as_deref())
-                && same_optional(existing.notes.as_deref(), notes.as_deref())
+            let payment_date_supplied = normalize_optional(request.payment_date.as_deref()).is_some();
+            let stored_fp = payment_repository::get_idempotency_fingerprint(conn, &existing.id)?;
+            let same_payload = match stored_fp {
+                Some(fp) => fp == request_fingerprint,
+                None => {
+                    let has_custom_bill =
+                        billing_repository::list_payment_bill_allocations(conn, &existing.id)?
+                            .into_iter()
+                            .filter_map(|(bill_id, _, _)| {
+                                billing_repository::get_bill(conn, &bill_id).ok().flatten()
+                            })
+                            .any(|b| b.coverage_kind == "custom");
+                    has_custom_bill
+                        && existing.member_id == request.member_id
+                        && existing.membership_plan_id == request.membership_plan_id
+                        && existing.membership_start_date == from_str
+                        && existing.membership_expiry_date == to_str
+                        && existing.payment_method == request.payment_method
+                        && same_optional(existing.payment_month.as_deref(), payment_month.as_deref())
+                }
+            };
+            let same_request = same_payload
+                && (!payment_date_supplied || existing.payment_date == payment_date)
                 && request
                     .expected_amount
                     .map_or(true, |expected| expected == existing.amount);
@@ -207,6 +240,28 @@ pub fn create(
     }
 
     if billing_repository::bill_overlaps_range(&tx, &membership.id, &from_str, &to_str)? {
+        // If a concurrent request with the same idempotency key already committed this
+        // custom window, recover and return its receipt instead of failing on overlap.
+        if let Some(ref key) = request.idempotency_key {
+            if let Some(existing) = payment_repository::get_by_idempotency_key(&tx, key)? {
+                let payment_date_supplied =
+                    normalize_optional(request.payment_date.as_deref()).is_some();
+                let stored_fp =
+                    payment_repository::get_idempotency_fingerprint(&tx, &existing.id)?;
+                if stored_fp.as_deref() == Some(request_fingerprint.as_str())
+                    && (!payment_date_supplied || existing.payment_date == payment_date)
+                    && request
+                        .expected_amount
+                        .map_or(true, |expected| expected == existing.amount)
+                {
+                    drop(tx);
+                    return payment_service::resolve_single(conn, existing);
+                }
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
+        }
         let next = next_start_date(&tx, &membership)?;
         return Err(AppError::ConflictError(format!(
             "Coverage {from_str} to {to_str} overlaps an existing period. Choose a start on or after {next}."
@@ -268,7 +323,7 @@ pub fn create(
         amount,
         discount_amount: 0,
         payment_method: request.payment_method.clone(),
-        payment_date,
+        payment_date: payment_date.clone(),
         membership_plan_id: membership.membership_plan_id.clone(),
         membership_start_date: from_str.clone(),
         membership_expiry_date: to_str.clone(),
@@ -283,11 +338,37 @@ pub fn create(
         updated_at: now.clone(),
     };
     payment_repository::create(&tx, &payment)?;
-    payment_repository::set_recurring_metadata(
+    if let Err(err) = payment_repository::set_idempotency_metadata(
         &tx,
         &payment.id,
         request.idempotency_key.as_deref(),
-    )?;
+        request
+            .idempotency_key
+            .as_ref()
+            .map(|_| request_fingerprint.as_str()),
+    ) {
+        if let Some(ref key) = request.idempotency_key {
+            drop(tx);
+            if let Some(existing) = payment_repository::get_by_idempotency_key(conn, key)? {
+                let payment_date_supplied =
+                    normalize_optional(request.payment_date.as_deref()).is_some();
+                let stored_fp =
+                    payment_repository::get_idempotency_fingerprint(conn, &existing.id)?;
+                if stored_fp.as_deref() == Some(request_fingerprint.as_str())
+                    && (!payment_date_supplied || existing.payment_date == payment_date)
+                    && request
+                        .expected_amount
+                        .map_or(true, |expected| expected == existing.amount)
+                {
+                    return payment_service::resolve_single(conn, existing);
+                }
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
+        }
+        return Err(err);
+    }
     billing_service::allocate_payment(&tx, &payment.id, std::slice::from_ref(&bill), amount, &now)?;
 
     let receipt = Receipt {
@@ -541,6 +622,50 @@ mod tests {
     }
 
     #[test]
+    fn idempotency_omitted_date_replays_but_explicit_date_must_match() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let start = parse_date(&today_iso()).unwrap() + Duration::days(30);
+        let end = start + Duration::days(9);
+        let request = |payment_date: Option<&str>| CreateCustomPaymentRequest {
+            member_id: member_id.clone(),
+            membership_plan_id: plan_id.clone(),
+            from_date: start.format("%Y-%m-%d").to_string(),
+            to_date: end.format("%Y-%m-%d").to_string(),
+            payment_method: "Cash".into(),
+            payment_date: payment_date.map(str::to_string),
+            payment_month: None,
+            notes: None,
+            expected_amount: None,
+            idempotency_key: Some("date-key".into()),
+        };
+
+        let first = create(&conn, request(None)).unwrap();
+        conn.execute(
+            "UPDATE payments SET payment_date=?1 WHERE id=?2",
+            params!["2020-01-01", first.id.as_str()],
+        )
+        .unwrap();
+
+        let replay = create(&conn, request(None)).unwrap();
+        assert_eq!(replay.id, first.id);
+
+        let replay_empty = create(&conn, request(Some(""))).unwrap();
+        assert_eq!(replay_empty.id, first.id);
+
+        let replay_whitespace = create(&conn, request(Some("   "))).unwrap();
+        assert_eq!(replay_whitespace.id, first.id);
+
+        let same_explicit_date = create(&conn, request(Some("2020-01-01"))).unwrap();
+        assert_eq!(same_explicit_date.id, first.id);
+
+        assert!(matches!(
+            create(&conn, request(Some("2020-01-02"))),
+            Err(AppError::ConflictError(_))
+        ));
+    }
+
+    #[test]
     fn rejects_stale_expected_amount() {
         let conn = test_db();
         let (member_id, plan_id) = setup(&conn);
@@ -562,5 +687,58 @@ mod tests {
             create(&conn, request),
             Err(AppError::ConflictError(_))
         ));
+    }
+
+    #[test]
+    fn voiding_custom_payment_removes_custom_bill_and_frees_dates() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let start = parse_date(&today_iso()).unwrap() + Duration::days(30);
+        let end = start + Duration::days(9);
+        let from_str = start.format("%Y-%m-%d").to_string();
+        let to_str = end.format("%Y-%m-%d").to_string();
+
+        let first = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id: member_id.clone(),
+                membership_plan_id: plan_id.clone(),
+                from_date: from_str.clone(),
+                to_date: to_str.clone(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("custom-void-1".into()),
+            },
+        )
+        .unwrap();
+
+        payment_service::void_payment(&conn, &first.id, "wrong dates").unwrap();
+
+        let bills = billing_repository::list_member_bills(&conn, &member_id).unwrap();
+        assert!(
+            !bills.iter().any(|b| b.coverage_kind == "custom"),
+            "voided custom bill should be removed"
+        );
+
+        let rebooked = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id,
+                membership_plan_id: plan_id,
+                from_date: from_str,
+                to_date: to_str,
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("custom-void-2".into()),
+            },
+        )
+        .unwrap();
+        assert_ne!(rebooked.id, first.id);
     }
 }

@@ -268,4 +268,29 @@ mod tests {
             assert!(generate_report(&conn, req).is_ok());
         }
     }
+
+    #[test]
+    fn should_include_admission_fees_in_financial_report() {
+        let conn = test_db();
+        let now = crate::utils::dates::now_iso8601();
+        conn.execute(
+            "INSERT INTO members (id, member_number, full_name, admission_fee, admission_date, is_archived, created_at, updated_at) \
+             VALUES ('m1', 'GYM-000001', 'Ali', 2500, '2026-12-10', 0, ?1, ?1)",
+            rusqlite::params![now],
+        )
+        .unwrap();
+
+        let mut req = base_req("financial");
+        req.date_from = Some("2026-12-01".into());
+        req.date_to = Some("2026-12-31".into());
+        match generate_report(&conn, req).unwrap() {
+            ReportResponse::Financial(r) => {
+                assert_eq!(r.admission_fee_revenue, 2500);
+                assert_eq!(r.admission_fee_count, 1);
+                assert_eq!(r.total_revenue, 2500);
+                assert_eq!(r.net_income, 2500);
+            }
+            _ => panic!("Expected Financial report"),
+        }
+    }
 }

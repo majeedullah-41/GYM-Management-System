@@ -20,6 +20,9 @@ export interface DashboardSummary {
   expired_members: number;
   today_revenue: number;
   month_revenue: number;
+  today_admission_revenue: number;
+  month_admission_revenue: number;
+  month_new_admissions: number;
   month_expenses: number;
   month_net_income: number;
   total_outstanding: number;

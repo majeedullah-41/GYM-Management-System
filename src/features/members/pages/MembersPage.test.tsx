@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../../components/feedback/ToastProvider";
 import { MembersPage } from "./MembersPage";
@@ -47,6 +47,7 @@ function member(overrides: Partial<MemberResponse> = {}): MemberResponse {
     notes: null,
     is_archived: false,
     admission_date: "2026-06-25",
+    admission_fee: null,
     membership_plan_id: "plan-1",
     membership_plan_name: "Monthly Plan",
     membership_start_date: "2026-06-25",
@@ -55,6 +56,7 @@ function member(overrides: Partial<MemberResponse> = {}): MemberResponse {
     monthly_fee: 2000,
     outstanding_balance: 0,
     days_since_last_payment: null,
+    days_left: null,
     is_paid: true,
     created_at: "2026-06-25T10:00:00Z",
     updated_at: "2026-06-25T10:00:00Z",
@@ -119,9 +121,75 @@ describe("MembersPage balance", () => {
     expect(outstanding.queryByText("Rs. -3,000")).not.toBeInTheDocument();
   });
 
-  it("shows days since the last payment", async () => {
-    renderPage([member({ days_since_last_payment: 12 })]);
+  it("shows days left for each member", async () => {
+    renderPage([
+      member({ days_left: 12 }),
+      member({
+        id: "member-2",
+        member_number: "GYM-000002",
+        full_name: "Bilal Khan",
+        days_left: -3,
+      }),
+    ]);
     expect(await screen.findByText("Ahmad Khan")).toBeInTheDocument();
+    expect(screen.getByText("Days Left")).toBeInTheDocument();
     expect(screen.getByText("12 days")).toBeInTheDocument();
+    expect(screen.getByText("Expired 3d ago")).toBeInTheDocument();
+  });
+
+  it("marks recent admissions as New Admission and displays optional admission fee", async () => {
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+      now.getDate(),
+    ).padStart(2, "0")}`;
+    renderPage([
+      member({
+        full_name: "New Joiner",
+        admission_date: today,
+        admission_fee: 1500,
+      }),
+    ]);
+    expect(await screen.findByText("New Joiner")).toBeInTheDocument();
+    expect(screen.getByText("New Admission")).toBeInTheDocument();
+    expect(screen.getByText("Adm: Rs. 1,500")).toBeInTheDocument();
+  });
+
+  it("sorts new admissions to the top and requires a plan when adding a member", async () => {
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+      now.getDate(),
+    ).padStart(2, "0")}`;
+    renderPage([
+      member({
+        id: "m-old",
+        member_number: "GYM-000001",
+        full_name: "Older Member",
+        admission_date: "2025-01-01",
+      }),
+      member({
+        id: "m-new",
+        member_number: "GYM-000002",
+        full_name: "Fresh Member",
+        admission_date: today,
+      }),
+    ]);
+
+    expect(await screen.findByText("Fresh Member")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /sort: new admission/i }));
+    const rows = screen.getAllByRole("row");
+    expect(within(rows[1]).getByText("Fresh Member")).toBeInTheDocument();
+    expect(within(rows[2]).getByText("Older Member")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /add member/i }));
+    fireEvent.change(screen.getByPlaceholderText("e.g. Ahmad Khan"), {
+      target: { value: "Test Member" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("03xxxxxxxxx"), {
+      target: { value: "03001234567" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /register member/i }));
+
+    expect(await screen.findByText("Membership plan is required")).toBeInTheDocument();
   });
 });

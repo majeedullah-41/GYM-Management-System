@@ -74,7 +74,10 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
         const p = await listMemberPayments(member.id);
         if (cancelled) return;
         setPayments(p);
-        const planId = p.length > 0 ? p[0].membership_plan_id : member.membership_plan_id;
+        const planId =
+          member.membership_plan_id ??
+          p.find((payment) => !payment.is_voided)?.membership_plan_id ??
+          p[0]?.membership_plan_id;
         if (planId) {
           const s = await getPaymentSummary(member.id, planId).catch(() => null);
           if (!cancelled) setSummary(s);
@@ -387,6 +390,19 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
               </span>
               <p className="mt-1 font-semibold text-emerald-700">
                 {hidden ? maskValue() : formatCurrency(totalPaid)}
+              </p>
+            </div>
+
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                Admission Fee
+              </span>
+              <p className="mt-1 font-semibold text-indigo-700">
+                {member.admission_fee != null && member.admission_fee > 0
+                  ? hidden
+                    ? maskValue()
+                    : formatCurrency(member.admission_fee)
+                  : "—"}
               </p>
             </div>
 

@@ -69,7 +69,12 @@ function errorMessage(error: unknown): string {
 
 function getDateRange(preset: DatePreset): { date_from: string; date_to: string } {
   const today = new Date();
-  const fmt = (d: Date) => d.toISOString().split("T")[0];
+  const fmt = (d: Date) => {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  };
 
   switch (preset) {
     case "today":
@@ -561,7 +566,7 @@ export function ReportsPage() {
                     <DollarSign size={14} className="text-[#17613f]" />
                     <span>Financials & Memberships</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
                     <StatCard
                       icon={TrendingUp}
                       label="Total Revenue"
@@ -569,6 +574,15 @@ export function ReportsPage() {
                       helper={`${result.financial.payment_count} payments collected`}
                       iconClass="bg-emerald-100 text-emerald-700"
                       surfaceClass="bg-gradient-to-br from-emerald-50 to-white"
+                      hidden={hidden}
+                    />
+                    <StatCard
+                      icon={UserCheck}
+                      label="Admission Fees"
+                      value={formatCurrency(result.financial.admission_fee_revenue ?? 0)}
+                      helper={`${result.financial.admission_fee_count ?? 0} new admission(s)`}
+                      iconClass="bg-indigo-100 text-indigo-700"
+                      surfaceClass="bg-gradient-to-br from-indigo-50 to-white"
                       hidden={hidden}
                     />
                     <StatCard
@@ -746,7 +760,7 @@ export function ReportsPage() {
 
             {/* When on Finances tab */}
             {activeTab === "financial" && (
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
                 <StatCard
                   icon={TrendingUp}
                   label="Total Revenue"
@@ -754,6 +768,15 @@ export function ReportsPage() {
                   helper={`${result.financial.payment_count} payments collected`}
                   iconClass="bg-emerald-100 text-emerald-700"
                   surfaceClass="bg-gradient-to-br from-emerald-50 to-white"
+                  hidden={hidden}
+                />
+                <StatCard
+                  icon={UserCheck}
+                  label="Admission Fees"
+                  value={formatCurrency(result.financial.admission_fee_revenue ?? 0)}
+                  helper={`${result.financial.admission_fee_count ?? 0} new admission(s)`}
+                  iconClass="bg-indigo-100 text-indigo-700"
+                  surfaceClass="bg-gradient-to-br from-indigo-50 to-white"
                   hidden={hidden}
                 />
                 <StatCard

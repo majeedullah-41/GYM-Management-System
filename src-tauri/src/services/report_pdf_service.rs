@@ -77,6 +77,16 @@ pub fn render_report_pdf(
         "Total Revenue",
         &format!("Rs. {}", fmt_amt(financial.total_revenue)),
     ));
+    if financial.admission_fee_revenue > 0 {
+        lines.push(LineItem::kv(
+            "Admission Fees",
+            &format!("Rs. {}", fmt_amt(financial.admission_fee_revenue)),
+        ));
+        lines.push(LineItem::kv(
+            "Paid Admissions",
+            &financial.admission_fee_count.to_string(),
+        ));
+    }
     lines.push(LineItem::kv(
         "Total Expenses",
         &format!("Rs. {}", fmt_amt(financial.total_expenses)),
@@ -793,6 +803,8 @@ mod tests {
     fn sample_financial() -> FinancialReportResponse {
         FinancialReportResponse {
             total_revenue: 55000,
+            admission_fee_revenue: 0,
+            admission_fee_count: 0,
             total_expenses: 20000,
             net_income: 35000,
             payment_count: 12,
@@ -896,6 +908,8 @@ mod tests {
     fn renders_empty_report() {
         let fin = FinancialReportResponse {
             total_revenue: 0,
+            admission_fee_revenue: 0,
+            admission_fee_count: 0,
             total_expenses: 0,
             net_income: 0,
             payment_count: 0,

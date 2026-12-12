@@ -51,6 +51,7 @@ export interface PaymentAllocation {
 
 export interface PaymentSummary {
   plan_price: number;
+  billing_cycle_days?: number;
   back_due: number;
   new_period_due: number;
   previously_paid: number;
@@ -197,10 +198,15 @@ export async function listMemberPayments(memberId: string): Promise<PaymentRespo
   });
 }
 
-export async function getPaymentSummary(memberId: string, planId: string): Promise<PaymentSummary> {
+export async function getPaymentSummary(
+  memberId: string,
+  planId: string,
+  paymentDate?: string | null,
+): Promise<PaymentSummary> {
   return invokeCommand<PaymentSummary>("get_payment_summary", {
     memberId: memberId,
     planId: planId,
+    paymentDate: paymentDate ?? null,
   });
 }
 

@@ -6,6 +6,7 @@ export type MemberFieldKey =
   | "gender"
   | "date_of_birth"
   | "admission_date"
+  | "admission_fee"
   | "blood_group"
   | "address"
   | "notes"
@@ -44,10 +45,21 @@ export const MEMBER_FIELDS: MemberFieldDef[] = [
     label: "Admission Date",
     description: "Defaults to today, can be set to any date",
   },
+  {
+    key: "admission_fee",
+    label: "Admission Fee",
+    description: "Optional one-time admission fee (separate from monthly fee)",
+  },
   { key: "blood_group", label: "Blood Group", description: "A+, B-, etc." },
   { key: "address", label: "Address", description: "Residential address" },
   { key: "notes", label: "Notes", description: "Any additional information" },
-  { key: "membership_plan_id", label: "Membership Plan", description: "Assigned plan on sign-up" },
+  {
+    key: "membership_plan_id",
+    label: "Membership Plan",
+    required: true,
+    locked: true,
+    description: "Assigned plan on sign-up (required)",
+  },
 ];
 
 export const FORM_ROWS: MemberFieldKey[][] = [
@@ -55,7 +67,7 @@ export const FORM_ROWS: MemberFieldKey[][] = [
   ["father_name", "phone"],
   ["cnic", "gender"],
   ["date_of_birth"],
-  ["admission_date"],
+  ["admission_date", "admission_fee"],
   ["blood_group"],
   ["address"],
   ["notes"],
@@ -70,6 +82,7 @@ export const DEFAULT_VISIBLE_MEMBER_FIELDS: MemberFieldKey[] = [
   "gender",
   "date_of_birth",
   "admission_date",
+  "admission_fee",
   "blood_group",
   "address",
   "membership_plan_id",
@@ -83,6 +96,7 @@ export interface FormData {
   address: string;
   date_of_birth: string;
   admission_date: string;
+  admission_fee: string;
   gender: string;
   blood_group: string;
   notes: string;
@@ -98,6 +112,7 @@ export const EMPTY_FORM: FormData = {
   address: "",
   date_of_birth: "",
   admission_date: "",
+  admission_fee: "",
   gender: "",
   blood_group: "",
   notes: "",

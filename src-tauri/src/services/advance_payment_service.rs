@@ -130,6 +130,20 @@ pub fn preview(
     })
 }
 
+fn advance_payment_fingerprint(request: &CreateAdvancePaymentRequest) -> String {
+    fn normalize(v: Option<&str>) -> &str {
+        v.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("")
+    }
+    payment_service::hash_idempotency_fingerprint(&serde_json::json!({
+        "flow": "advance",
+        "member_id": request.member_id,
+        "period_count": request.period_count,
+        "payment_method": request.payment_method,
+        "payment_month": normalize(request.payment_month.as_deref()),
+        "notes": normalize(request.note.as_deref()),
+    }))
+}
+
 /// Creates one payment that pre-pays `period_count` upcoming plan cycles inside
 /// one transaction (one payment, one receipt). The member must have no
 /// outstanding dues. The amount is computed authoritatively here in Rust.
@@ -146,6 +160,7 @@ pub fn create(
             PAYMENT_METHODS.join(", ")
         )));
     }
+    let request_fingerprint = advance_payment_fingerprint(&request);
     if let Some(ref key) = request.idempotency_key {
         if key.trim().is_empty() {
             return Err(AppError::ValidationError(
@@ -153,6 +168,33 @@ pub fn create(
             ));
         }
         if let Some(existing) = payment_repository::get_by_idempotency_key(conn, key)? {
+            let normalize = |v: Option<&str>| {
+                v.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let payment_date_supplied = normalize(request.payment_date.as_deref()).is_some();
+            let resolved_date = resolve_payment_date(request.payment_date.as_deref())?;
+            let stored_fp = payment_repository::get_idempotency_fingerprint(conn, &existing.id)?;
+            let same_payload = match stored_fp {
+                Some(fp) => fp == request_fingerprint,
+                None => {
+                    let alloc_count =
+                        billing_repository::list_payment_allocations(conn, &existing.id)?.len();
+                    existing.member_id == request.member_id
+                        && existing.payment_method == request.payment_method
+                        && normalize(existing.payment_month.as_deref())
+                            == normalize(request.payment_month.as_deref())
+                        && alloc_count == request.period_count as usize
+                }
+            };
+            let same_request =
+                same_payload && (!payment_date_supplied || existing.payment_date == resolved_date);
+            if !same_request {
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
             return payment_service::resolve_single(conn, existing);
         }
     }
@@ -242,11 +284,39 @@ pub fn create(
         updated_at: now.clone(),
     };
     payment_repository::create(&tx, &payment)?;
-    payment_repository::set_recurring_metadata(
+    if let Err(err) = payment_repository::set_idempotency_metadata(
         &tx,
         &payment.id,
         request.idempotency_key.as_deref(),
-    )?;
+        request
+            .idempotency_key
+            .as_ref()
+            .map(|_| request_fingerprint.as_str()),
+    ) {
+        if let Some(ref key) = request.idempotency_key {
+            drop(tx);
+            if let Some(existing) = payment_repository::get_by_idempotency_key(conn, key)? {
+                let payment_date_supplied = request
+                    .payment_date
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some();
+                let resolved_date = resolve_payment_date(request.payment_date.as_deref())?;
+                let stored_fp =
+                    payment_repository::get_idempotency_fingerprint(conn, &existing.id)?;
+                if stored_fp.as_deref() == Some(request_fingerprint.as_str())
+                    && (!payment_date_supplied || existing.payment_date == resolved_date)
+                {
+                    return payment_service::resolve_single(conn, existing);
+                }
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
+        }
+        return Err(err);
+    }
     billing_service::allocate_payment(&tx, &payment.id, &targets, amount, &now)?;
 
     let receipt = Receipt {

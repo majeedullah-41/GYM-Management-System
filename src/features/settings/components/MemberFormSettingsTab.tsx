@@ -41,6 +41,7 @@ export function MemberFormSettingsTab() {
       );
       if (!fields.includes("full_name")) fields.unshift("full_name");
       if (!fields.includes("phone")) fields.push("phone");
+      if (!fields.includes("membership_plan_id")) fields.push("membership_plan_id");
       setVisibleFields(new Set(fields));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load member form settings");

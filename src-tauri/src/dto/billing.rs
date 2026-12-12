@@ -45,6 +45,7 @@ pub struct MembershipBillingSummary {
     pub membership_plan_id: Option<String>,
     pub plan_name: Option<String>,
     pub monthly_fee: i64,
+    pub billing_cycle_days: Option<i32>,
     pub enrollment_date: Option<String>,
     pub membership_status: Option<String>,
     pub previous_dues: i64,

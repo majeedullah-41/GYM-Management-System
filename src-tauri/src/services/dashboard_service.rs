@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, Utc};
+use chrono::{Datelike, Local};
 use rusqlite::{params, Connection};
 
 use crate::dto::dashboard::{DashboardSummary, ExpiringMember};
@@ -7,19 +7,17 @@ use crate::errors::AppError;
 use crate::repositories::{expense_repository, member_repository, payment_repository};
 
 pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppError> {
-    let today = Utc::now().date_naive();
+    let today = Local::now().date_naive();
     let today_str = today.format("%Y-%m-%d").to_string();
 
-    let month_start = Local::now()
-        .date_naive()
+    let month_start = today
         .with_day(1)
         .unwrap()
         .format("%Y-%m-%d")
         .to_string();
     let month_end = {
-        let now = Local::now().date_naive();
-        let y = now.year();
-        let m = now.month();
+        let y = today.year();
+        let m = today.month();
         let last_day = if m == 12 {
             chrono::NaiveDate::from_ymd_opt(y + 1, 1, 1)
         } else {
@@ -95,6 +93,33 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
         |row| row.get(0),
     )?;
 
+    // Preserve historical collected admission fees even after permanent member deletion.
+    let today_admission_revenue: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(admission_fee), 0) FROM members \
+         WHERE admission_fee IS NOT NULL AND admission_fee > 0 \
+           AND COALESCE(admission_date, date(created_at, 'localtime')) = ?1",
+        params![today_str],
+        |row| row.get(0),
+    )?;
+
+    let month_admission_revenue: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(admission_fee), 0) FROM members \
+         WHERE admission_fee IS NOT NULL AND admission_fee > 0 \
+           AND COALESCE(admission_date, date(created_at, 'localtime')) >= ?1 \
+           AND COALESCE(admission_date, date(created_at, 'localtime')) <= ?2",
+        params![month_start, month_end],
+        |row| row.get(0),
+    )?;
+
+    let month_new_admissions: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM members \
+         WHERE deleted_at IS NULL \
+           AND COALESCE(admission_date, date(created_at, 'localtime')) >= ?1 \
+           AND COALESCE(admission_date, date(created_at, 'localtime')) <= ?2",
+        params![month_start, month_end],
+        |row| row.get(0),
+    )?;
+
     let month_expenses = expense_repository::total_by_date_range(conn, &month_start, &month_end)?;
 
     let recent_payments_raw = payment_repository::list(conn, "", None, None, None, None, None)?;
@@ -130,6 +155,7 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
                 notes: m.notes.clone(),
                 is_archived: m.is_archived,
                 admission_date: m.admission_date.clone(),
+                admission_fee: m.admission_fee,
                 membership_plan_id: m.membership_plan_id.clone(),
                 membership_plan_name: billing.plan_name.map(|v| crate::utils::formatting::capitalize_name(&v)),
                 membership_start_date: billing.enrollment_date,
@@ -138,6 +164,7 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
                 monthly_fee: (billing.monthly_fee > 0).then_some(billing.monthly_fee),
                 outstanding_balance: outstanding,
                 days_since_last_payment: billing.days_since_last_payment,
+                days_left: billing.days_left,
                 is_paid: outstanding <= 0,
                 created_at: m.created_at.clone(),
                 updated_at: m.updated_at.clone(),
@@ -175,10 +202,14 @@ pub fn get_dashboard_summary(conn: &Connection) -> Result<DashboardSummary, AppE
         active_members,
         expiring_soon,
         expired_members,
-        today_revenue,
+        today_revenue: today_revenue + today_admission_revenue,
         month_revenue,
+        today_admission_revenue,
+        month_admission_revenue,
+        month_new_admissions,
         month_expenses,
-        month_net_income: (month_revenue + month_supplement_sales) - month_expenses,
+        month_net_income: (month_revenue + month_admission_revenue + month_supplement_sales)
+            - month_expenses,
         total_outstanding,
         month_supplement_sales,
         month_supplement_profit,
@@ -244,7 +275,7 @@ mod tests {
     fn should_calculate_revenue() {
         let conn = test_db();
         let now = crate::utils::dates::now_iso8601();
-        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
 
         let member_id = "m1";
         let plan_id = "p1";
@@ -294,7 +325,7 @@ mod tests {
     fn should_populate_expiring_members() {
         let conn = test_db();
         let now = crate::utils::dates::now_iso8601();
-        let today = Utc::now().date_naive();
+        let today = Local::now().date_naive();
         let billing_start = (today - chrono::Duration::days(26))
             .format("%Y-%m-%d")
             .to_string();
@@ -332,7 +363,7 @@ mod tests {
     fn should_populate_recent_payments() {
         let conn = test_db();
         let now = crate::utils::dates::now_iso8601();
-        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
 
         let member_id = "m1";
         let plan_id = "p1";
@@ -359,5 +390,27 @@ mod tests {
 
         let summary = get_dashboard_summary(&conn).unwrap();
         assert_eq!(summary.recent_payments.len(), 1);
+    }
+
+    #[test]
+    fn should_include_admission_fees_in_dashboard_metrics() {
+        let conn = test_db();
+        let now = crate::utils::dates::now_iso8601();
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+
+        conn.execute(
+            "INSERT INTO members (id, member_number, full_name, admission_fee, admission_date, is_archived, created_at, updated_at) \
+             VALUES ('m1', 'GYM-000001', 'Ali', 2000, ?1, 0, ?2, ?2)",
+            params![today, now],
+        )
+        .unwrap();
+
+        let summary = get_dashboard_summary(&conn).unwrap();
+        assert_eq!(summary.today_admission_revenue, 2000);
+        assert_eq!(summary.month_admission_revenue, 2000);
+        assert_eq!(summary.month_new_admissions, 1);
+        assert_eq!(summary.today_revenue, 2000);
+        assert_eq!(summary.month_net_income, 2000);
+        assert_eq!(summary.total_outstanding, 0);
     }
 }

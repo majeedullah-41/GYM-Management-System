@@ -66,6 +66,20 @@ import {
 } from "../memberFields";
 
 const BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"];
+
+function isNewAdmission(member: MemberResponse): boolean {
+  const dateStr = member.admission_date ?? member.created_at?.slice(0, 10);
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const [ty, tm, td] = todayIso().split("-").map(Number);
+  const admMs = Date.UTC(y, m - 1, d);
+  const todayMs = Date.UTC(ty, tm - 1, td);
+  if (todayMs < admMs) return false;
+  // Tag lasts for one calendar month from the admission date.
+  const lastDayOfTargetMonth = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const expiresMs = Date.UTC(y, m, Math.min(d, lastDayOfTargetMonth));
+  return todayMs <= expiresMs;
+}
 const BLOOD_GROUP_OPTIONS = [
   { value: "", label: "All Blood Groups" },
   ...BLOOD_GROUPS.map((group) => ({ value: group, label: group })),
@@ -86,7 +100,8 @@ type SortField =
   | "blood_group"
   | "membership_plan_name"
   | "membership_expiry_date"
-  | "outstanding_balance";
+  | "outstanding_balance"
+  | "new_admission";
 type SortDir = "asc" | "desc";
 
 const AVATAR_COLORS = [
@@ -222,6 +237,14 @@ function sortMembers(members: MemberResponse[], field: SortField, dir: SortDir):
         va = a.outstanding_balance;
         vb = b.outstanding_balance;
         break;
+      case "new_admission": {
+        const aNew = isNewAdmission(a) ? 1 : 0;
+        const bNew = isNewAdmission(b) ? 1 : 0;
+        if (aNew !== bNew) return dir === "desc" ? bNew - aNew : aNew - bNew;
+        const da = a.admission_date ?? a.created_at.slice(0, 10);
+        const db = b.admission_date ?? b.created_at.slice(0, 10);
+        return dir === "desc" ? db.localeCompare(da) : da.localeCompare(db);
+      }
       default:
         return 0;
     }
@@ -344,6 +367,7 @@ export function MembersPage({
       );
       if (!fields.includes("full_name")) fields.unshift("full_name");
       if (!fields.includes("phone")) fields.push("phone");
+      if (!fields.includes("membership_plan_id")) fields.push("membership_plan_id");
       setFormFieldKeys(fields);
     } catch {
       setFormFieldKeys(DEFAULT_VISIBLE_MEMBER_FIELDS);
@@ -451,6 +475,7 @@ export function MembersPage({
       address: member.address ?? "",
       date_of_birth: member.date_of_birth ?? "",
       admission_date: member.admission_date ?? "",
+      admission_fee: member.admission_fee != null && member.admission_fee > 0 ? String(member.admission_fee) : "",
       gender: member.gender ?? "",
       blood_group: member.blood_group ?? "",
       notes: member.notes ?? "",
@@ -471,6 +496,10 @@ export function MembersPage({
       errors.phone = "Phone must be exactly 11 digits";
     if (formData.cnic.trim() && formData.cnic.replace(/-/g, "").length !== 13)
       errors.cnic = "CNIC must be exactly 13 digits";
+    if (formData.admission_fee.trim() && !/^\d+$/.test(formData.admission_fee.trim()))
+      errors.admission_fee = "Admission fee must be a whole number (0 or more)";
+    if (!editingMember && !formData.membership_plan_id)
+      errors.membership_plan_id = "Membership plan is required";
     setFormErrors(errors);
     return Object.keys(errors).length === 0;
   };
@@ -503,6 +532,11 @@ export function MembersPage({
         admission_date: visible("admission_date")
           ? formData.admission_date || null
           : existingField("admission_date"),
+        admission_fee: visible("admission_fee")
+          ? formData.admission_fee.trim()
+            ? Number(formData.admission_fee)
+            : null
+          : (editingMember?.admission_fee ?? null),
         gender: visible("gender") ? formData.gender || null : existingField("gender"),
         blood_group: visible("blood_group")
           ? formData.blood_group || null
@@ -788,6 +822,24 @@ export function MembersPage({
               className="w-36 text-xs"
             />
 
+            <Button
+              variant={sortField === "new_admission" ? "primary" : "secondary"}
+              size="sm"
+              onClick={() => {
+                if (sortField === "new_admission") {
+                  setSortField("member_number");
+                  setSortDir("asc");
+                } else {
+                  setSortField("new_admission");
+                  setSortDir("desc");
+                }
+              }}
+              className="text-xs"
+            >
+              <ArrowUpDown size={13} />
+              Sort: New Admission
+            </Button>
+
             <label className="flex items-center gap-2 text-xs font-medium text-text-muted cursor-pointer select-none rounded-md border border-border px-3 py-2 hover:bg-secondary-bg transition-colors">
               <input
                 type="checkbox"
@@ -895,7 +947,7 @@ export function MembersPage({
                     </span>
                   </th>
                   <th className="px-4 py-3 text-left">Status</th>
-                  <th className="px-4 py-3 text-right">Days Since Payment</th>
+                  <th className="px-4 py-3 text-right">Days Left</th>
                   <th
                     onClick={() => toggleSort("outstanding_balance")}
                     className="cursor-pointer select-none px-4 py-3 text-right hover:text-text-primary"
@@ -950,9 +1002,24 @@ export function MembersPage({
                               {m.full_name.charAt(0).toUpperCase()}
                             </span>
                             <div className="min-w-0">
-                              <span className="block truncate text-sm font-semibold text-text-primary group-hover:text-primary transition-colors">
-                                {m.full_name}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate text-sm font-semibold text-text-primary group-hover:text-primary transition-colors">
+                                  {m.full_name}
+                                </span>
+                                {isNewAdmission(m) && (
+                                  <span className="inline-flex items-center rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 border border-indigo-200/70">
+                                    New Admission
+                                  </span>
+                                )}
+                                {m.admission_fee != null && m.admission_fee > 0 && (
+                                  <span
+                                    title="One-time admission fee (separate from monthly fee)"
+                                    className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 border border-emerald-200/70"
+                                  >
+                                    Adm: {hidden ? maskValue() : formatCurrency(m.admission_fee)}
+                                  </span>
+                                )}
+                              </div>
                               {m.father_name && (
                                 <span className="block truncate text-[11px] text-text-muted">
                                   S/O {m.father_name}
@@ -997,10 +1064,22 @@ export function MembersPage({
                           </Badge>
                         </td>
 
-                        {/* Days Since Last Payment */}
-                        <td className="px-4 py-3 text-right font-medium text-text-primary">
-                          {m.days_since_last_payment != null
-                            ? `${m.days_since_last_payment} days`
+                        {/* Days Left */}
+                        <td
+                          className={`px-4 py-3 text-right font-medium ${
+                            m.days_left == null
+                              ? "text-text-muted"
+                              : m.days_left < 0
+                                ? "text-red-600"
+                                : m.days_left <= 7
+                                  ? "text-amber-600"
+                                  : "text-emerald-700"
+                          }`}
+                        >
+                          {m.days_left != null
+                            ? m.days_left < 0
+                              ? `Expired ${Math.abs(m.days_left)}d ago`
+                              : `${m.days_left} days`
                             : "—"}
                         </td>
 
@@ -1186,6 +1265,8 @@ export function MembersPage({
           visibleFields={visibleFields}
           formData={formData}
           errors={formErrors}
+          requirePlan={!editingMember}
+          lockAdmissionFee={Boolean(editingMember?.admission_fee && editingMember.admission_fee > 0)}
           onChange={(key, value) =>
             setFormData((prev) => {
               if (key === "membership_plan_id") {

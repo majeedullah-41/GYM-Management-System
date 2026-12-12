@@ -1,5 +1,17 @@
 use chrono::{Duration, NaiveDate};
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+pub(crate) fn hash_idempotency_fingerprint(payload: &serde_json::Value) -> String {
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    let mut hex = String::with_capacity(3 + digest.len() * 2);
+    hex.push_str("v1:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", byte);
+    }
+    hex
+}
 
 use crate::dto::payment::{
     CreatePaymentRequest, PaymentResponse, PaymentSummary, UpdatePaymentRequest,
@@ -35,6 +47,435 @@ fn determine_enrollment_start_date(
         .unwrap_or_else(|_| payment_date.to_string())
 }
 
+fn parse_upcoming_token(token: &str) -> Result<Option<(NaiveDate, NaiveDate)>, AppError> {
+    // Only explicit `upcoming:` and `preview:` tokens may materialize a new bill;
+    // stale `period:` aliases for persisted bills must never create bills on another membership.
+    let rest = if let Some(rest) = token.strip_prefix("upcoming:") {
+        rest
+    } else if let Some(rest) = token.strip_prefix("preview:") {
+        rest
+    } else {
+        return Ok(None);
+    };
+    let Some((start_raw, end_raw)) = rest.split_once(':') else {
+        return Err(AppError::ValidationError(format!(
+            "Invalid upcoming period identifier '{}'",
+            token
+        )));
+    };
+    let start = NaiveDate::parse_from_str(start_raw.trim(), "%Y-%m-%d").map_err(|_| {
+        AppError::ValidationError(format!("Invalid upcoming start date '{}'", start_raw))
+    })?;
+    let end = NaiveDate::parse_from_str(end_raw.trim(), "%Y-%m-%d").map_err(|_| {
+        AppError::ValidationError(format!("Invalid upcoming end date '{}'", end_raw))
+    })?;
+    if end < start {
+        return Err(AppError::ValidationError(
+            "Upcoming period end date cannot be before start date".into(),
+        ));
+    }
+    Ok(Some((start, end)))
+}
+
+fn ensure_upcoming_cycle_bill(
+    tx: &Connection,
+    membership: &crate::models::Membership,
+    membership_bills: &mut Vec<crate::models::MonthlyBill>,
+    start: NaiveDate,
+    end: NaiveDate,
+    now: &str,
+) -> Result<crate::models::MonthlyBill, AppError> {
+    let cycle_days = i64::from(membership.billing_cycle_days);
+    let days = (end - start).num_days() + 1;
+    if days != cycle_days {
+        return Err(AppError::ValidationError(format!(
+            "Upcoming period must span {} days (got {})",
+            cycle_days, days
+        )));
+    }
+    let billing_start = crate::services::billing_service::parse_date(&membership.billing_start_date)?;
+    if start < billing_start {
+        return Err(AppError::ValidationError(format!(
+            "Upcoming period cannot start before the membership billing start date ({})",
+            membership.billing_start_date
+        )));
+    }
+    let start_str = start.format("%Y-%m-%d").to_string();
+    let end_str = end.format("%Y-%m-%d").to_string();
+
+    if let Some(existing) = membership_bills
+        .iter()
+        .find(|b| b.period_start == start_str && b.period_end == end_str)
+    {
+        if existing.expected_amount - existing.paid_amount - existing.discount_amount <= 0 {
+            return Err(AppError::ConflictError(format!(
+                "Period {} to {} is already paid",
+                start_str, end_str
+            )));
+        }
+        return Ok(existing.clone());
+    }
+
+    if membership_bills
+        .iter()
+        .any(|b| !(b.period_end < start_str || b.period_start > end_str))
+    {
+        return Err(AppError::ConflictError(format!(
+            "Upcoming period {} to {} overlaps an existing bill",
+            start_str, end_str
+        )));
+    }
+
+    // Regular upcoming cycles must align to the active cycle baseline (day after
+    // the latest recorded bill before `start`, or `billing_start_date` when none).
+    let anchor = membership_bills
+        .iter()
+        .filter(|b| b.period_end < start_str)
+        .map(|b| b.period_end.as_str())
+        .max()
+        .map(|d| crate::services::billing_service::parse_date(d).map(|date| date + Duration::days(1)))
+        .transpose()?
+        .unwrap_or(billing_start);
+    let offset = (start - anchor).num_days();
+    if offset < 0 || offset % cycle_days != 0 {
+        return Err(AppError::ValidationError(format!(
+            "Upcoming period {} to {} must align with the membership billing cycle starting {}",
+            start_str,
+            end_str,
+            anchor.format("%Y-%m-%d")
+        )));
+    }
+
+    let today = crate::utils::dates::today_iso();
+    let postpaid = crate::services::billing_service::is_postpaid(tx);
+    let status = crate::services::billing_service::bill_status(
+        &start_str,
+        &end_str,
+        0,
+        0,
+        membership.agreed_fee,
+        &today,
+    );
+    let bill = crate::models::MonthlyBill {
+        id: uuid::Uuid::new_v4().to_string(),
+        membership_id: membership.id.clone(),
+        member_id: membership.member_id.clone(),
+        membership_plan_id: membership.membership_plan_id.clone(),
+        billing_period: crate::services::billing_service::cycle_key(start),
+        period_start: start_str.clone(),
+        period_end: end_str.clone(),
+        due_date: if postpaid { end_str } else { start_str },
+        expected_amount: membership.agreed_fee,
+        paid_amount: 0,
+        discount_amount: 0,
+        status: status.to_string(),
+        coverage_kind: "cycle".into(),
+        created_at: now.to_string(),
+        updated_at: now.to_string(),
+    };
+    if !crate::repositories::billing_repository::insert_bill(tx, &bill)? {
+        return Err(AppError::ConflictError(format!(
+            "Period {} to {} is already recorded",
+            bill.period_start, bill.period_end
+        )));
+    }
+    membership_bills.push(bill.clone());
+    Ok(bill)
+}
+
+enum BillLookup<'a> {
+    Unique(&'a crate::models::MonthlyBill),
+    NotFound,
+    Ambiguous(String),
+}
+
+fn lookup_bill_id_or_alias<'a>(
+    bills: &'a [crate::models::MonthlyBill],
+    id_or_alias: &str,
+    active_membership_id: Option<&str>,
+) -> BillLookup<'a> {
+    if let Some(exact) = bills.iter().find(|b| b.id == id_or_alias) {
+        return BillLookup::Unique(exact);
+    }
+    if let Some(rest) = id_or_alias.strip_prefix("preview:") {
+        let preview_matches: Vec<&crate::models::MonthlyBill> = bills
+            .iter()
+            .filter(|b| {
+                active_membership_id.map_or(true, |mid| b.membership_id == mid)
+                    && format!("{}:{}", b.period_start, b.period_end) == rest
+            })
+            .collect();
+        return match preview_matches.len() {
+            0 => BillLookup::NotFound,
+            1 => BillLookup::Unique(preview_matches[0]),
+            _ => BillLookup::Ambiguous(format!(
+                "Preview period '{}' matches multiple unpaid bills; select each bill by ID",
+                id_or_alias
+            )),
+        };
+    }
+    // Ranges are only unique per membership: an ended membership can leave an unpaid
+    // bill with the same dates as one on a re-enrolled membership.
+    let range_matches: Vec<&crate::models::MonthlyBill> = bills
+        .iter()
+        .filter(|b| format!("period:{}:{}", b.period_start, b.period_end) == id_or_alias)
+        .collect();
+    match range_matches.len() {
+        0 => {}
+        1 => return BillLookup::Unique(range_matches[0]),
+        _ => {
+            return BillLookup::Ambiguous(format!(
+                "Period range '{}' matches multiple unpaid bills; select each bill by ID",
+                id_or_alias
+            ))
+        }
+    }
+    let period_matches: Vec<&crate::models::MonthlyBill> = bills
+        .iter()
+        .filter(|b| format!("period:{}", b.billing_period) == id_or_alias)
+        .collect();
+    match period_matches.len() {
+        0 => BillLookup::NotFound,
+        1 => BillLookup::Unique(period_matches[0]),
+        _ => BillLookup::Ambiguous(format!(
+            "Period alias '{}' matches multiple unpaid bills; select each bill by ID or date range",
+            id_or_alias
+        )),
+    }
+}
+
+fn resolve_bill_id_or_alias<'a>(
+    bills: &'a [crate::models::MonthlyBill],
+    id_or_alias: &str,
+    not_found_prefix: &str,
+    active_membership_id: Option<&str>,
+) -> Result<&'a crate::models::MonthlyBill, AppError> {
+    match lookup_bill_id_or_alias(bills, id_or_alias, active_membership_id) {
+        BillLookup::Unique(bill) => Ok(bill),
+        BillLookup::NotFound => Err(AppError::ValidationError(format!(
+            "{} '{}' is not an outstanding bill for this member",
+            not_found_prefix, id_or_alias
+        ))),
+        BillLookup::Ambiguous(msg) => Err(AppError::ValidationError(msg)),
+    }
+}
+
+fn resolve_payment_targets(
+    tx: &Connection,
+    membership: &crate::models::Membership,
+    member_id: &str,
+    bill_ids: Option<&Vec<String>>,
+    now: &str,
+) -> Result<(Vec<crate::models::MonthlyBill>, std::collections::HashMap<String, String>), AppError> {
+    let mut alias_map = std::collections::HashMap::new();
+    let Some(selected_ids) = bill_ids else {
+        let targets = crate::repositories::billing_repository::list_outstanding_bills(tx, member_id)?;
+        return Ok((targets, alias_map));
+    };
+    if selected_ids.is_empty() {
+        return Err(AppError::ValidationError(
+            "Please select at least one billing period to pay".into(),
+        ));
+    }
+
+    let mut all_unpaid = crate::repositories::billing_repository::list_unpaid_bills(tx, member_id)?;
+    let mut parsed_upcoming: Vec<(String, NaiveDate, NaiveDate)> = Vec::new();
+    for bid in selected_ids {
+        if bid.starts_with("upcoming:") {
+            if let Some((start, end)) = parse_upcoming_token(bid)? {
+                parsed_upcoming.push((bid.clone(), start, end));
+            }
+            continue;
+        }
+        match lookup_bill_id_or_alias(&all_unpaid, bid, Some(&membership.id)) {
+            BillLookup::Unique(_) => {}
+            BillLookup::Ambiguous(msg) => return Err(AppError::ValidationError(msg)),
+            BillLookup::NotFound => {
+                if let Some((start, end)) = parse_upcoming_token(bid)? {
+                    parsed_upcoming.push((bid.clone(), start, end));
+                }
+            }
+        }
+    }
+    if !parsed_upcoming.is_empty() {
+        let mut membership_bills: Vec<crate::models::MonthlyBill> =
+            crate::repositories::billing_repository::list_member_bills(tx, member_id)?
+                .into_iter()
+                .filter(|b| b.membership_id == membership.id)
+                .collect();
+        // Insert chronologically so multi-period selections share the pre-request cycle baseline.
+        parsed_upcoming.sort_by_key(|(_, start, _)| *start);
+        for (bid, start, end) in parsed_upcoming {
+            let bill = ensure_upcoming_cycle_bill(
+                tx,
+                membership,
+                &mut membership_bills,
+                start,
+                end,
+                now,
+            )?;
+            alias_map.insert(bid, bill.id.clone());
+            if !all_unpaid.iter().any(|existing| existing.id == bill.id) {
+                all_unpaid.push(bill);
+            }
+        }
+    }
+
+    let mut resolved_bill_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for bid in selected_ids {
+        let lookup = alias_map.get(bid).map(String::as_str).unwrap_or(bid.as_str());
+        let matched =
+            resolve_bill_id_or_alias(&all_unpaid, lookup, "Bill", Some(&membership.id))?;
+        resolved_bill_ids.insert(matched.id.clone());
+    }
+
+    all_unpaid.retain(|b| resolved_bill_ids.contains(&b.id));
+    all_unpaid.sort_by(|a, b| {
+        a.period_start
+            .cmp(&b.period_start)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+    Ok((all_unpaid, alias_map))
+}
+
+fn regular_payment_fingerprint(request: &CreatePaymentRequest) -> String {
+    fn normalize(v: Option<&str>) -> &str {
+        v.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("")
+    }
+    let bill_ids = request.bill_ids.as_ref().map(|ids| {
+        let mut sorted: Vec<String> = ids.clone();
+        sorted.sort();
+        sorted
+    });
+    let mut discounts: Vec<(String, i64)> = request
+        .discounts
+        .as_ref()
+        .map(|ds| {
+            ds.iter()
+                .map(|d| (d.monthly_bill_id.clone(), d.amount))
+                .collect()
+        })
+        .unwrap_or_default();
+    discounts.sort();
+    hash_idempotency_fingerprint(&serde_json::json!({
+        "flow": "regular",
+        "member_id": request.member_id,
+        "membership_plan_id": request.membership_plan_id,
+        "amount": request.amount,
+        "payment_method": request.payment_method,
+        "payment_date": request.payment_date,
+        "payment_month": normalize(request.payment_month.as_deref()),
+        "description": normalize(request.description.as_deref()),
+        "reference": normalize(request.reference.as_deref()),
+        "notes": normalize(request.notes.as_deref()),
+        "bill_ids": bill_ids,
+        "discounts": discounts,
+    }))
+}
+
+fn check_regular_idempotency_match(
+    conn: &Connection,
+    existing: &Payment,
+    request: &CreatePaymentRequest,
+    request_fingerprint: &str,
+) -> Result<bool, AppError> {
+    let stored_fp = payment_repository::get_idempotency_fingerprint(conn, &existing.id)?;
+    if let Some(fp) = stored_fp {
+        return Ok(fp == request_fingerprint);
+    }
+    let normalize = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let request_discount = match request.discounts.as_ref() {
+        Some(ds) => ds.iter().try_fold(0i64, |acc, d| acc.checked_add(d.amount)).ok_or_else(
+            || AppError::ValidationError("Discount total exceeds allowed range".into()),
+        )?,
+        None => 0,
+    };
+    // Legacy NULL-fingerprint fallback ignores editable text fields (description,
+    // reference, notes) and verifies immutable payment fields + recorded bill flow.
+    let basic_match = existing.member_id == request.member_id
+        && existing.membership_plan_id == request.membership_plan_id
+        && existing.amount == request.amount
+        && existing.discount_amount == request_discount
+        && existing.payment_method == request.payment_method
+        && existing.payment_date == request.payment_date
+        && normalize(existing.payment_month.as_deref())
+            == normalize(request.payment_month.as_deref());
+    if !basic_match {
+        return Ok(false);
+    }
+    let recorded_alloc_ids: std::collections::HashSet<String> =
+        crate::repositories::billing_repository::list_payment_bill_allocations(conn, &existing.id)?
+            .into_iter()
+            .map(|(bill_id, _, _)| bill_id)
+            .collect();
+    let recorded_discounts: Vec<(String, i64)> = {
+        let mut ds =
+            crate::repositories::billing_repository::list_payment_discounts(conn, &existing.id)?;
+        ds.sort();
+        ds
+    };
+    let mut recorded_bill_ids = recorded_alloc_ids;
+    for (bill_id, _) in &recorded_discounts {
+        recorded_bill_ids.insert(bill_id.clone());
+    }
+    let mut recorded_bills: Vec<crate::models::MonthlyBill> = Vec::new();
+    for bill_id in &recorded_bill_ids {
+        if let Some(bill) = crate::repositories::billing_repository::get_bill(conn, bill_id)? {
+            // Legacy custom-coverage payments target `custom` bills and cannot replay as regular.
+            if bill.coverage_kind == "custom" {
+                return Ok(false);
+            }
+            recorded_bills.push(bill);
+        }
+    }
+    if recorded_bills.is_empty() {
+        return Ok(false);
+    }
+    let resolve_legacy_id = |token: &str| -> Option<String> {
+        if let Some(rest) = token.strip_prefix("upcoming:") {
+            let matches: Vec<&crate::models::MonthlyBill> = recorded_bills
+                .iter()
+                .filter(|b| format!("{}:{}", b.period_start, b.period_end) == rest)
+                .collect();
+            return (matches.len() == 1).then(|| matches[0].id.clone());
+        }
+        match lookup_bill_id_or_alias(&recorded_bills, token, None) {
+            BillLookup::Unique(b) => Some(b.id.clone()),
+            _ => None,
+        }
+    };
+    if let Some(ref requested_ids) = request.bill_ids {
+        let mut resolved_req: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for token in requested_ids {
+            let Some(bill_id) = resolve_legacy_id(token) else {
+                return Ok(false);
+            };
+            resolved_req.insert(bill_id);
+        }
+        if recorded_bill_ids != resolved_req {
+            return Ok(false);
+        }
+    }
+    if let Some(ref requested_discounts) = request.discounts {
+        let mut req_ds: Vec<(String, i64)> = Vec::new();
+        for d in requested_discounts.iter().filter(|d| d.amount > 0) {
+            let Some(bill_id) = resolve_legacy_id(&d.monthly_bill_id) else {
+                return Ok(false);
+            };
+            req_ds.push((bill_id, d.amount));
+        }
+        req_ds.sort();
+        if recorded_discounts != req_ds {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn create_payment(
     conn: &Connection,
     request: CreatePaymentRequest,
@@ -53,6 +494,7 @@ pub fn create_payment(
         )));
     }
 
+    let request_fingerprint = regular_payment_fingerprint(&request);
     if let Some(ref key) = request.idempotency_key {
         if key.trim().is_empty() {
             return Err(AppError::ValidationError(
@@ -60,6 +502,11 @@ pub fn create_payment(
             ));
         }
         if let Some(existing) = payment_repository::get_by_idempotency_key(conn, key)? {
+            if !check_regular_idempotency_match(conn, &existing, &request, &request_fingerprint)? {
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
             return resolve_payment_response(conn, existing);
         }
     }
@@ -95,6 +542,17 @@ pub fn create_payment(
     }
 
     let tx = conn.unchecked_transaction()?;
+    if let Some(ref key) = request.idempotency_key {
+        if let Some(existing) = payment_repository::get_by_idempotency_key(&tx, key)? {
+            if !check_regular_idempotency_match(&tx, &existing, &request, &request_fingerprint)? {
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
+            drop(tx);
+            return resolve_payment_response(conn, existing);
+        }
+    }
     let membership = match crate::repositories::billing_repository::get_open_membership(
         &tx,
         &request.member_id,
@@ -155,43 +613,28 @@ pub fn create_payment(
             )?
         }
     };
+    let now = now_iso8601();
     crate::services::billing_service::ensure_monthly_billing_generated(&tx, &request.member_id)?;
-    let mut targets =
-        crate::repositories::billing_repository::list_outstanding_bills(&tx, &request.member_id)?;
-    if let Some(ref selected_ids) = request.bill_ids {
-        if selected_ids.is_empty() {
-            return Err(AppError::ValidationError(
-                "Please select at least one billing period to pay".into(),
-            ));
-        }
-        for bid in selected_ids {
-            if !targets
-                .iter()
-                .any(|b| &b.id == bid || format!("period:{}", b.billing_period) == *bid)
-            {
-                return Err(AppError::ValidationError(format!(
-                    "Bill '{}' is not an outstanding bill for this member",
-                    bid
-                )));
-            }
-        }
-        targets.retain(|b| {
-            selected_ids.contains(&b.id)
-                || selected_ids.contains(&format!("period:{}", b.billing_period))
-        });
-    }
-    let discounts = request.discounts.unwrap_or_default();
+    let (targets, alias_map) = resolve_payment_targets(
+        &tx,
+        &membership,
+        &request.member_id,
+        request.bill_ids.as_ref(),
+        &now,
+    )?;
+    let discounts = request.discounts.as_deref().unwrap_or(&[]);
     let mut resolved_discounts: Vec<(&crate::models::MonthlyBill, i64)> = Vec::new();
-    for d in &discounts {
-        let bill = targets
-            .iter()
-            .find(|b| b.id == d.monthly_bill_id || format!("period:{}", b.billing_period) == d.monthly_bill_id)
-            .ok_or_else(|| {
-                AppError::ValidationError(format!(
-                    "Discount period '{}' is not outstanding for this member",
-                    d.monthly_bill_id
-                ))
-            })?;
+    for d in discounts {
+        let resolved_id = alias_map
+            .get(&d.monthly_bill_id)
+            .map(String::as_str)
+            .unwrap_or(d.monthly_bill_id.as_str());
+        let bill = resolve_bill_id_or_alias(
+            &targets,
+            resolved_id,
+            "Discount period",
+            Some(&membership.id),
+        )?;
         resolved_discounts.push((bill, d.amount));
     }
     let total_discount: i64 = resolved_discounts.iter().map(|(_, a)| *a).sum();
@@ -245,7 +688,6 @@ pub fn create_payment(
     }
 
     let membership_amount = request.amount;
-    let now = now_iso8601();
     let receipt_number = payment_repository::next_receipt_number(&tx)?;
     let mut remaining = membership_amount;
     let mut covered_bills: Vec<&crate::models::MonthlyBill> = Vec::new();
@@ -296,11 +738,29 @@ pub fn create_payment(
     };
 
     payment_repository::create(&tx, &payment)?;
-    payment_repository::set_recurring_metadata(
+    if let Err(err) = payment_repository::set_idempotency_metadata(
         &tx,
         &payment.id,
         request.idempotency_key.as_deref(),
-    )?;
+        request
+            .idempotency_key
+            .as_ref()
+            .map(|_| request_fingerprint.as_str()),
+    ) {
+        // Recover if a concurrent writer committed the same idempotency key first.
+        if let Some(ref key) = request.idempotency_key {
+            drop(tx);
+            if let Some(existing) = payment_repository::get_by_idempotency_key(conn, key)? {
+                if check_regular_idempotency_match(conn, &existing, &request, &request_fingerprint)? {
+                    return resolve_payment_response(conn, existing);
+                }
+                return Err(AppError::ConflictError(
+                    "This payment request key was already used for a different request".into(),
+                ));
+            }
+        }
+        return Err(err);
+    }
     let today = crate::utils::dates::today_iso();
     for (bill, amount) in &resolved_discounts {
         if *amount <= 0 {
@@ -370,10 +830,20 @@ pub fn create_payment(
     Ok(response)
 }
 
+#[allow(dead_code)]
 pub fn get_payment_summary(
     conn: &Connection,
     member_id: &str,
     plan_id: &str,
+) -> Result<PaymentSummary, AppError> {
+    get_payment_summary_for_date(conn, member_id, plan_id, None)
+}
+
+pub fn get_payment_summary_for_date(
+    conn: &Connection,
+    member_id: &str,
+    plan_id: &str,
+    payment_date: Option<&str>,
 ) -> Result<PaymentSummary, AppError> {
     let plan = membership_plan_repository::get_by_id(conn, plan_id)?
         .ok_or_else(|| AppError::NotFoundError(format!("Plan '{}' not found", plan_id)))?;
@@ -397,6 +867,16 @@ pub fn get_payment_summary(
     let has_open_membership =
         crate::repositories::billing_repository::get_open_membership(conn, member_id)?.is_some();
     let today = crate::utils::dates::today_iso();
+    let explicit_payment_date = match payment_date.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .map_err(|_| {
+                    AppError::ValidationError("Invalid payment date format. Use YYYY-MM-DD".into())
+                })?,
+        ),
+        None => None,
+    };
     let postpaid = crate::services::billing_service::is_postpaid(conn);
     let (back_due, current_month_fee, bills) = if !has_open_membership {
         let member = member_repository::get_operational_by_id(conn, member_id)?
@@ -407,41 +887,54 @@ pub fn get_payment_summary(
         let has_history =
             crate::repositories::billing_repository::has_membership_history(conn, member_id)?;
         let has_payments = !is_first_payment;
+        let effective_payment_date = explicit_payment_date.as_deref().unwrap_or(&today);
         let start_date_str = determine_enrollment_start_date(
             member.admission_date.as_deref(),
-            &today,
+            effective_payment_date,
             has_history,
             has_payments,
         );
         let start_date = NaiveDate::parse_from_str(&start_date_str, "%Y-%m-%d").map_err(|_| {
             AppError::ValidationError(format!("Invalid date '{start_date_str}'"))
         })?;
+        // Guard against unbounded preview generation on extreme dates while allowing
+        // up to 10 years of legitimate backdated or forward-dated previews.
+        let max_span_days = 3650;
+        if (today_date - start_date).num_days().abs() > max_span_days {
+            return Err(AppError::ValidationError(
+                "Payment date is too far from today to preview billing periods".into(),
+            ));
+        }
         let cycle_days = i64::from(plan.duration_days);
         let mut cursor = start_date;
         let mut preview_bills = Vec::new();
         let mut past_dues = 0;
         let mut current_fee = 0;
-        while cursor <= today_date {
+        while cursor <= today_date || preview_bills.is_empty() {
             let following = cursor + Duration::days(cycle_days);
             let period_end = following - Duration::days(1);
-            let is_current = if postpaid {
-                today_date < period_end
-            } else {
-                today_date < following
-            };
-            let status = if is_current { "CURRENT" } else { "DUE" };
+            let is_future = cursor > today_date;
+            let is_current = !is_future
+                && if postpaid {
+                    today_date < period_end
+                } else {
+                    today_date < following
+                };
+            let status = if is_future || is_current { "CURRENT" } else { "DUE" };
             let period_key = crate::services::billing_service::cycle_key(cursor);
+            let period_start_str = cursor.format("%Y-%m-%d").to_string();
+            let period_end_str = period_end.format("%Y-%m-%d").to_string();
             let bill = crate::dto::billing::MonthlyBillResponse {
-                id: format!("period:{}", period_key),
+                id: format!("preview:{}:{}", period_start_str, period_end_str),
                 membership_id: String::new(),
                 membership_plan_id: plan.id.clone(),
                 billing_period: period_key,
-                period_start: cursor.format("%Y-%m-%d").to_string(),
-                period_end: period_end.format("%Y-%m-%d").to_string(),
+                period_start: period_start_str.clone(),
+                period_end: period_end_str.clone(),
                 due_date: if postpaid {
-                    period_end.format("%Y-%m-%d").to_string()
+                    period_end_str
                 } else {
-                    cursor.format("%Y-%m-%d").to_string()
+                    period_start_str
                 },
                 expected_amount: plan.price,
                 paid_amount: 0,
@@ -452,7 +945,7 @@ pub fn get_payment_summary(
             };
             if is_current {
                 current_fee += plan.price;
-            } else {
+            } else if !is_future {
                 past_dues += plan.price;
             }
             preview_bills.push(bill);
@@ -481,6 +974,12 @@ pub fn get_payment_summary(
             billing.monthly_fee
         } else {
             plan.price
+        },
+        // Preview periods for members without an open membership use the plan's duration.
+        billing_cycle_days: if has_open_membership {
+            billing.billing_cycle_days.unwrap_or(plan.duration_days)
+        } else {
+            plan.duration_days
         },
         back_due,
         new_period_due,
@@ -598,6 +1097,7 @@ pub fn void_payment(
     let now = now_iso8601();
     let tx = conn.unchecked_transaction()?;
     let today = crate::utils::dates::today_iso();
+    let mut touched_bill_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (bill_id, paid, amount) in
         crate::repositories::billing_repository::list_payment_bill_allocations(&tx, id)?
     {
@@ -616,6 +1116,7 @@ pub fn void_payment(
         crate::repositories::billing_repository::set_bill_paid(
             &tx, &bill_id, new_paid, status, &now,
         )?;
+        touched_bill_ids.insert(bill_id);
     }
     for (bill_id, amount) in
         crate::repositories::billing_repository::list_payment_discounts(&tx, id)?
@@ -635,10 +1136,16 @@ pub fn void_payment(
         crate::repositories::billing_repository::set_bill_discount(
             &tx, &bill_id, new_discount, status, &now,
         )?;
+        touched_bill_ids.insert(bill_id);
     }
     payment_repository::void_payment(&tx, id, reason.trim(), &now)?;
     payment_repository::delete_allocations_for_payment(&tx, id)?;
     crate::repositories::billing_repository::delete_payment_discounts_for_payment(&tx, id)?;
+    // Voiding a custom coverage payment removes its ad-hoc bill so it does not
+    // become an unpaid due or keep blocking the same dates from being re-booked.
+    for bill_id in &touched_bill_ids {
+        crate::repositories::billing_repository::delete_unreferenced_custom_bill(&tx, bill_id)?;
+    }
     tx.commit()?;
 
     log::info!("Voided payment {}: {}", payment.receipt_number, reason);
@@ -791,6 +1298,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: Some(admission.clone()),
+            admission_fee: None,
                 membership_plan_id: None,
                 monthly_fee: None,
             },
@@ -874,6 +1382,7 @@ mod tests {
                 blood_group: None,
                 notes: None,
                 admission_date: Some(admission.clone()),
+            admission_fee: None,
                 membership_plan_id: Some(plan_id.clone()),
                 monthly_fee: None,
             },
@@ -1905,5 +2414,403 @@ mod tests {
         assert_eq!(updated_due.paid_amount, 0);
         assert_eq!(updated_current.status, "PAID");
         assert_eq!(updated_current.paid_amount, 2000);
+    }
+
+    #[test]
+    fn should_allow_paying_current_and_upcoming_periods_under_postpaid() {
+        let conn = test_db();
+        crate::repositories::settings_repository::save_billing_settings(
+            &conn,
+            &crate::repositories::settings_repository::BillingSettings {
+                timing: "postpaid".to_string(),
+            },
+        )
+        .unwrap();
+        let (member_id, plan_id, bills) = member_with_outstanding_periods(&conn);
+        let current = bills.iter().find(|b| b.status == "CURRENT").expect("current bill");
+        let next_start = NaiveDate::parse_from_str(&current.period_end, "%Y-%m-%d").unwrap()
+            + Duration::days(1);
+        let next_end = next_start + Duration::days(29);
+        let upcoming_id = format!(
+            "upcoming:{}:{}",
+            next_start.format("%Y-%m-%d"),
+            next_end.format("%Y-%m-%d")
+        );
+
+        let mut request = valid_request(&member_id, &plan_id, 3500);
+        request.bill_ids = Some(vec![current.id.clone(), upcoming_id.clone()]);
+        request.discounts = Some(vec![PaymentDiscountRequest {
+            monthly_bill_id: upcoming_id,
+            amount: 500,
+        }]);
+
+        let payment = create_payment(&conn, request).expect("current + upcoming payment should succeed");
+        assert_eq!(payment.amount, 3500);
+        assert_eq!(payment.discount_amount, 500);
+        assert_eq!(payment.membership_start_date, current.period_start);
+        assert_eq!(payment.membership_expiry_date, next_end.format("%Y-%m-%d").to_string());
+        assert_eq!(payment.allocations.len(), 2);
+
+        let summary = crate::services::billing_service::get_billing_summary(&conn, &member_id).unwrap();
+        assert_eq!(summary.paid_through.as_deref(), Some(next_end.format("%Y-%m-%d").to_string().as_str()));
+    }
+
+    #[test]
+    fn should_reject_overlapping_or_wrong_length_upcoming_period() {
+        let conn = test_db();
+        let (member_id, plan_id, bills) = member_with_outstanding_periods(&conn);
+        let current = bills.iter().find(|b| b.status == "CURRENT").expect("current bill");
+
+        let mut wrong_len = valid_request(&member_id, &plan_id, 2000);
+        let next_start = NaiveDate::parse_from_str(&current.period_end, "%Y-%m-%d").unwrap()
+            + Duration::days(1);
+        wrong_len.bill_ids = Some(vec![format!(
+            "upcoming:{}:{}",
+            next_start.format("%Y-%m-%d"),
+            (next_start + Duration::days(10)).format("%Y-%m-%d")
+        )]);
+        assert!(matches!(create_payment(&conn, wrong_len), Err(AppError::ValidationError(_))));
+
+        let mut overlapping = valid_request(&member_id, &plan_id, 2000);
+        let overlap_start = NaiveDate::parse_from_str(&current.period_start, "%Y-%m-%d").unwrap()
+            + Duration::days(5);
+        let overlap_end = overlap_start + Duration::days(29);
+        overlapping.bill_ids = Some(vec![format!(
+            "upcoming:{}:{}",
+            overlap_start.format("%Y-%m-%d"),
+            overlap_end.format("%Y-%m-%d")
+        )]);
+        assert!(matches!(create_payment(&conn, overlapping), Err(AppError::ConflictError(_))));
+    }
+
+    #[test]
+    fn should_reject_shifted_off_cycle_upcoming_period() {
+        let conn = test_db();
+        let (member_id, plan_id, bills) = member_with_outstanding_periods(&conn);
+        let current = bills.iter().find(|b| b.status == "CURRENT").expect("current bill");
+        let shifted_start = NaiveDate::parse_from_str(&current.period_end, "%Y-%m-%d").unwrap()
+            + Duration::days(6);
+        let shifted_end = shifted_start + Duration::days(29);
+
+        let mut request = valid_request(&member_id, &plan_id, 2000);
+        request.bill_ids = Some(vec![format!(
+            "upcoming:{}:{}",
+            shifted_start.format("%Y-%m-%d"),
+            shifted_end.format("%Y-%m-%d")
+        )]);
+        assert!(matches!(
+            create_payment(&conn, request),
+            Err(AppError::ValidationError(_))
+        ));
+    }
+
+    #[test]
+    fn should_generate_skipped_upcoming_cycle_once_when_later_cycle_was_paid_first() {
+        let conn = test_db();
+        let member_id = insert_test_member(&conn, "Ahmad");
+        let plan_id = insert_test_plan(&conn, "Monthly", 2000, 30, true);
+        let today = NaiveDate::parse_from_str(&crate::utils::dates::today_iso(), "%Y-%m-%d").unwrap();
+        let start = today - Duration::days(10);
+        let skipped_start = start + Duration::days(30);
+        let skipped_end = skipped_start + Duration::days(29);
+        let paid_start = start + Duration::days(60);
+        let paid_end = paid_start + Duration::days(29);
+
+        crate::services::billing_service::create_membership_for_plan(
+            &conn,
+            &member_id,
+            &plan_id,
+            &start.format("%Y-%m-%d").to_string(),
+            None,
+        )
+        .unwrap();
+        crate::services::billing_service::ensure_billing_generated_at(&conn, &member_id, today)
+            .unwrap();
+
+        // Pay cycle 3 before cycle 2 is generated.
+        let mut request = valid_request(&member_id, &plan_id, 2000);
+        request.payment_date = today.format("%Y-%m-%d").to_string();
+        request.bill_ids = Some(vec![format!(
+            "upcoming:{}:{}",
+            paid_start.format("%Y-%m-%d"),
+            paid_end.format("%Y-%m-%d")
+        )]);
+        create_payment(&conn, request).unwrap();
+
+        // Immediately after payment (before later generation), the skipped cycle is absent
+        // and paid_through reflects the settled cycle 3 end date.
+        let after_pay =
+            crate::repositories::billing_repository::list_member_bills(&conn, &member_id).unwrap();
+        assert!(
+            !after_pay.iter().any(|b| {
+                b.period_start == skipped_start.format("%Y-%m-%d").to_string()
+                    && b.period_end == skipped_end.format("%Y-%m-%d").to_string()
+            }),
+            "skipped cycle should not be created when paying a later upcoming cycle"
+        );
+        assert_eq!(
+            crate::services::billing_service::paid_through(&conn, &member_id).unwrap(),
+            Some(paid_end.format("%Y-%m-%d").to_string())
+        );
+
+        // When normal generation reaches the skipped cycle's end and beyond, it is generated once.
+        crate::services::billing_service::ensure_billing_generated_at(
+            &conn,
+            &member_id,
+            skipped_end,
+        )
+        .unwrap();
+        crate::services::billing_service::ensure_billing_generated_at(
+            &conn,
+            &member_id,
+            paid_start + Duration::days(10),
+        )
+        .unwrap();
+
+        let bills =
+            crate::repositories::billing_repository::list_member_bills(&conn, &member_id).unwrap();
+        let skipped: Vec<_> = bills
+            .iter()
+            .filter(|b| {
+                b.period_start == skipped_start.format("%Y-%m-%d").to_string()
+                    && b.period_end == skipped_end.format("%Y-%m-%d").to_string()
+            })
+            .collect();
+        assert_eq!(skipped.len(), 1);
+        let paid: Vec<_> = bills
+            .iter()
+            .filter(|b| {
+                b.period_start == paid_start.format("%Y-%m-%d").to_string()
+                    && b.period_end == paid_end.format("%Y-%m-%d").to_string()
+            })
+            .collect();
+        assert_eq!(paid.len(), 1);
+        assert_eq!(paid[0].status, "PAID");
+        assert_eq!(
+            crate::services::billing_service::paid_through(&conn, &member_id).unwrap(),
+            Some(paid_end.format("%Y-%m-%d").to_string())
+        );
+    }
+
+    #[test]
+    fn should_reject_ambiguous_period_alias_when_multiple_unpaid_bills_share_billing_period() {
+        let conn = test_db();
+        let member_id = insert_test_member(&conn, "Switch Plan Member");
+        let monthly_plan_id = insert_test_plan(&conn, "Monthly", 2000, 30, true);
+        let weekly_plan_id = insert_test_plan(&conn, "Weekly", 500, 7, true);
+
+        let first_ms = crate::services::billing_service::create_membership_for_plan(
+            &conn,
+            &member_id,
+            &monthly_plan_id,
+            "2026-12-01",
+            None,
+        )
+        .unwrap();
+        crate::services::billing_service::ensure_billing_generated_at(
+            &conn,
+            &member_id,
+            NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+        )
+        .unwrap();
+        crate::services::billing_service::end_active_membership(
+            &conn,
+            &member_id,
+            "cancelled",
+            "2026-12-01",
+        )
+        .unwrap();
+
+        let _second_ms = crate::services::billing_service::create_membership_for_plan(
+            &conn,
+            &member_id,
+            &weekly_plan_id,
+            "2026-12-01",
+            None,
+        )
+        .unwrap();
+        crate::services::billing_service::ensure_billing_generated_at(
+            &conn,
+            &member_id,
+            NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+        )
+        .unwrap();
+
+        let bills = crate::repositories::billing_repository::list_unpaid_bills(&conn, &member_id).unwrap();
+        let shared_key = crate::services::billing_service::cycle_key(
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        );
+        assert!(
+            bills.iter().filter(|b| b.billing_period == shared_key).count() >= 2,
+            "expected two unpaid bills sharing billing_period across memberships ({})",
+            first_ms.id
+        );
+        let weekly_bill = bills
+            .iter()
+            .find(|b| b.membership_plan_id == weekly_plan_id && b.billing_period == shared_key)
+            .expect("weekly bill")
+            .clone();
+
+        let mut ambiguous = valid_request(&member_id, &weekly_plan_id, 500);
+        ambiguous.bill_ids = Some(vec![format!("period:{}", shared_key)]);
+        assert!(matches!(
+            create_payment(&conn, ambiguous),
+            Err(AppError::ValidationError(_))
+        ));
+
+        let mut unambiguous = valid_request(&member_id, &weekly_plan_id, 500);
+        unambiguous.bill_ids = Some(vec![format!(
+            "period:{}:{}",
+            weekly_bill.period_start, weekly_bill.period_end
+        )]);
+        let paid = create_payment(&conn, unambiguous).unwrap();
+        assert_eq!(paid.amount, 500);
+    }
+
+    #[test]
+    fn should_reject_ambiguous_period_range_when_ended_and_new_membership_share_dates() {
+        let conn = test_db();
+        let member_id = insert_test_member(&conn, "Re-enrolled Member");
+        let plan_id = insert_test_plan(&conn, "Monthly", 1000, 30, true);
+        let start = days_ago(5);
+
+        let first_ms = crate::services::billing_service::create_membership_for_plan(
+            &conn, &member_id, &plan_id, &start, None,
+        )
+        .unwrap();
+        crate::services::billing_service::end_active_membership(
+            &conn, &member_id, "cancelled", &start,
+        )
+        .unwrap();
+        let second_ms = crate::services::billing_service::create_membership_for_plan(
+            &conn, &member_id, &plan_id, &start, None,
+        )
+        .unwrap();
+
+        let bills = crate::repositories::billing_repository::list_unpaid_bills(&conn, &member_id).unwrap();
+        let first_bill = bills
+            .iter()
+            .find(|b| b.membership_id == first_ms.id)
+            .expect("ended membership bill")
+            .clone();
+        let second_bill = bills
+            .iter()
+            .find(|b| {
+                b.membership_id == second_ms.id
+                    && b.period_start == first_bill.period_start
+                    && b.period_end == first_bill.period_end
+            })
+            .expect("re-enrolled membership bill with identical range")
+            .clone();
+
+        let mut ambiguous = valid_request(&member_id, &plan_id, 500);
+        ambiguous.bill_ids = Some(vec![format!(
+            "period:{}:{}",
+            first_bill.period_start, first_bill.period_end
+        )]);
+        assert!(matches!(
+            create_payment(&conn, ambiguous),
+            Err(AppError::ValidationError(_))
+        ));
+
+        let mut by_id = valid_request(&member_id, &plan_id, 500);
+        by_id.bill_ids = Some(vec![second_bill.id.clone()]);
+        let paid = create_payment(&conn, by_id).unwrap();
+        assert_eq!(paid.amount, 500);
+    }
+
+    #[test]
+    fn should_report_plan_cycle_days_for_preview_without_open_membership() {
+        let conn = test_db();
+        let member_id = insert_test_member(&conn, "Returning Member");
+        let plan_id = insert_test_plan(&conn, "Monthly", 1000, 30, true);
+        let start = days_ago(20);
+        crate::services::billing_service::create_membership_for_plan(
+            &conn, &member_id, &plan_id, &start, None,
+        )
+        .unwrap();
+        crate::services::billing_service::end_active_membership(
+            &conn, &member_id, "cancelled", &days_ago(1),
+        )
+        .unwrap();
+        // The ended membership keeps its 30-day cycle; previews use the edited plan duration.
+        conn.execute(
+            "UPDATE membership_plans SET duration_days = 35 WHERE id = ?1",
+            rusqlite::params![plan_id],
+        )
+        .unwrap();
+
+        let summary = get_payment_summary_for_date(&conn, &member_id, &plan_id, None).unwrap();
+        assert_eq!(summary.billing_cycle_days, 35);
+        assert_eq!(
+            summary.bills[0].period_end,
+            (NaiveDate::parse_from_str(&summary.bills[0].period_start, "%Y-%m-%d").unwrap()
+                + Duration::days(34))
+            .format("%Y-%m-%d")
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn should_shift_preview_summary_periods_when_payment_date_changes_without_open_membership() {
+        let conn = test_db();
+        let member_id = insert_test_member(&conn, "New Member");
+        let plan_id = insert_test_plan(&conn, "Monthly", 1000, 30, true);
+
+        let dec5 = get_payment_summary_for_date(&conn, &member_id, &plan_id, Some("2026-12-05"))
+            .unwrap();
+        assert_eq!(dec5.billing_cycle_days, 30);
+        assert_eq!(dec5.bills[0].period_start, "2026-12-05");
+        assert_eq!(dec5.bills[0].period_end, "2027-01-03");
+        assert_eq!(dec5.bills[0].id, "preview:2026-12-05:2027-01-03");
+
+        let dec6 = get_payment_summary_for_date(&conn, &member_id, &plan_id, Some("2026-12-06"))
+            .unwrap();
+        assert_eq!(dec6.bills[0].period_start, "2026-12-06");
+        assert_eq!(dec6.bills[0].period_end, "2027-01-04");
+        assert_eq!(dec6.bills[0].id, "preview:2026-12-06:2027-01-04");
+    }
+
+    #[test]
+    fn should_reject_reused_idempotency_key_with_different_payload() {
+        let conn = test_db();
+        let member_id = insert_test_member(&conn, "Idempotent Member");
+        let plan_id = insert_test_plan(&conn, "Monthly", 1000, 30, true);
+
+        let mut first = valid_request(&member_id, &plan_id, 500);
+        first.idempotency_key = Some("pay-key-1".into());
+        let created = create_payment(&conn, first).unwrap();
+
+        let mut replay = valid_request(&member_id, &plan_id, 500);
+        replay.idempotency_key = Some("pay-key-1".into());
+        let replayed = create_payment(&conn, replay).unwrap();
+        assert_eq!(replayed.id, created.id);
+
+        let mut different = valid_request(&member_id, &plan_id, 600);
+        different.idempotency_key = Some("pay-key-1".into());
+        assert!(matches!(
+            create_payment(&conn, different),
+            Err(AppError::ConflictError(_))
+        ));
+    }
+
+    #[test]
+    fn should_let_first_time_member_with_earlier_admission_date_pay_previewed_period() {
+        let conn = test_db();
+        let admission = days_ago(15);
+        let member_id = insert_test_member_with_admission(&conn, "Admitted Earlier", &admission);
+        let plan_id = insert_test_plan(&conn, "Monthly", 1000, 30, true);
+        let today = crate::utils::dates::today_iso();
+
+        let summary = get_payment_summary_for_date(&conn, &member_id, &plan_id, Some(&today))
+            .unwrap();
+        assert_eq!(summary.bills[0].period_start, admission);
+
+        let mut req = valid_request(&member_id, &plan_id, 1000);
+        req.payment_date = today;
+        req.bill_ids = Some(vec![summary.bills[0].id.clone()]);
+        let paid = create_payment(&conn, req).unwrap();
+        assert_eq!(paid.amount, 1000);
+        assert_eq!(paid.membership_start_date, admission);
     }
 }

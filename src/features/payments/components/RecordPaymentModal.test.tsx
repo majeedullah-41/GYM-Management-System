@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../../components/feedback/ToastProvider";
@@ -61,6 +61,7 @@ const mockMember: MemberResponse = {
   notes: null,
   is_archived: false,
   admission_date: "2026-06-25",
+  admission_fee: null,
   membership_plan_id: "plan-1",
   membership_plan_name: "Monthly Plan",
   membership_start_date: "2026-06-25",
@@ -69,6 +70,7 @@ const mockMember: MemberResponse = {
   monthly_fee: 1000,
   outstanding_balance: 4000,
   days_since_last_payment: null,
+  days_left: null,
   is_paid: false,
   created_at: "2026-06-25T10:00:00Z",
   updated_at: "2026-06-25T10:00:00Z",
@@ -86,7 +88,7 @@ const mockPlan: PlanResponse = {
   updated_at: "2026-01-01T00:00:00Z",
 };
 
-const today = new Date().toISOString().split("T")[0];
+const today = "2026-12-05";
 
 const mockSummaryWithPastDuesAndCurrent: PaymentSummary = {
   plan_price: 1000,
@@ -156,7 +158,7 @@ const mockSummaryWithPastDuesAndCurrent: PaymentSummary = {
       membership_id: "ms-1",
       membership_plan_id: "plan-1",
       billing_period: "2026-09",
-      period_start: today,
+      period_start: "2026-09-25",
       period_end: "2026-10-24",
       due_date: "2026-10-24",
       expected_amount: 1000,
@@ -242,6 +244,8 @@ function makeCustomPreview(
 
 describe("RecordPaymentModal period selection", () => {
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 11, 5, 12, 0, 0));
     vi.clearAllMocks();
     mocks.listMembers.mockResolvedValue([mockMember]);
     mocks.listActivePlans.mockResolvedValue([mockPlan]);
@@ -255,6 +259,7 @@ describe("RecordPaymentModal period selection", () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
   });
 
   it("defaults to selecting all ended postpaid periods when past dues exist", async () => {
@@ -262,9 +267,9 @@ describe("RecordPaymentModal period selection", () => {
       <ToastProvider>
         <RecordPaymentModal
           isOpen={true}
-          onClose={() => {}}
+          onClose={() => { }}
           initialMemberId="member-1"
-          onPaymentRecorded={() => {}}
+          onPaymentRecorded={() => { }}
         />
       </ToastProvider>,
     );
@@ -274,10 +279,10 @@ describe("RecordPaymentModal period selection", () => {
       (await screen.findAllByText("Rs. 4,000", {}, { timeout: 5000 })).length,
     ).toBeGreaterThan(0);
 
-    // All ended periods are due under postpaid billing.
+    // All ended periods are due under postpaid billing (1 upcoming period is also listed).
     const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
     expect(amountInput.value).toBe("4000");
-    expect(screen.getByText(/Selected Total \(4 of 4 periods\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Selected Total \(4 of 5 periods\)/)).toBeInTheDocument();
   });
 
   it("pays all ended postpaid periods on submit", async () => {
@@ -314,7 +319,7 @@ describe("RecordPaymentModal period selection", () => {
       <ToastProvider>
         <RecordPaymentModal
           isOpen={true}
-          onClose={() => {}}
+          onClose={() => { }}
           initialMemberId="member-1"
           onPaymentRecorded={onRecorded}
         />
@@ -340,38 +345,44 @@ describe("RecordPaymentModal period selection", () => {
   });
 
   it("allows selecting all periods using the select-all checkbox to charge past dues too", async () => {
+    vi.setSystemTime(new Date(2026, 9, 24, 12, 0, 0));
     const user = userEvent.setup();
     render(
       <ToastProvider>
         <RecordPaymentModal
           isOpen={true}
-          onClose={() => {}}
+          onClose={() => { }}
           initialMemberId="member-1"
-          onPaymentRecorded={() => {}}
+          onPaymentRecorded={() => { }}
         />
       </ToastProvider>,
     );
 
     await screen.findAllByText("Rs. 4,000");
 
-    // All ended periods start selected; clear them, then select all again.
-    await user.click(screen.getByTitle(/deselect all/i));
+    // All 4 ended periods start selected (with 1 upcoming unchecked); clicking select-all includes the upcoming row too.
     await user.click(screen.getByTitle(/select all/i));
 
-    // Amount input should now update to 4000
+    // Amount input should now update to 5000 (4 due + 1 upcoming)
     const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
-    expect(amountInput.value).toBe("4000");
+    expect(amountInput.value).toBe("5000");
 
     // Submit payment
     mocks.createPayment.mockResolvedValue({ id: "pay-all" });
     const recordBtn = screen.getByRole("button", { name: /^record payment$/i });
     await user.click(recordBtn);
 
-    // Verify createPayment received all 4 bill IDs
+    // Verify createPayment received all 5 period IDs
     expect(mocks.createPayment).toHaveBeenCalledWith(
       expect.objectContaining({
-        amount: 4000,
-        bill_ids: ["bill-past-1", "bill-past-2", "bill-past-3", "bill-current"],
+        amount: 5000,
+        bill_ids: [
+          "bill-past-1",
+          "bill-past-2",
+          "bill-past-3",
+          "bill-current",
+          "upcoming:2026-10-25:2026-11-23",
+        ],
       }),
     );
   });
@@ -382,9 +393,9 @@ describe("RecordPaymentModal period selection", () => {
       <ToastProvider>
         <RecordPaymentModal
           isOpen={true}
-          onClose={() => {}}
+          onClose={() => { }}
           initialMemberId="member-1"
-          onPaymentRecorded={() => {}}
+          onPaymentRecorded={() => { }}
         />
       </ToastProvider>,
     );
@@ -418,18 +429,92 @@ describe("RecordPaymentModal period selection", () => {
       <ToastProvider>
         <RecordPaymentModal
           isOpen={true}
-          onClose={() => {}}
+          onClose={() => { }}
           initialMemberId="member-1"
-          onPaymentRecorded={() => {}}
+          onPaymentRecorded={() => { }}
         />
       </ToastProvider>,
     );
 
     await screen.findAllByText("Rs. 4,000");
 
-    expect(screen.getByText("Pay for a custom coverage window")).toBeInTheDocument();
+    expect(screen.getByText("Need custom dates / partial days?")).toBeInTheDocument();
     expect(mocks.previewCustomPayment).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /^record payment$/i })).toBeEnabled();
+  });
+
+  it("allows selecting current and adding upcoming periods under postpaid mode", async () => {
+    vi.setSystemTime(new Date(2026, 11, 10, 12, 0, 0));
+    const user = userEvent.setup();
+    const postpaidCurrentSummary: PaymentSummary = {
+      ...mockSummaryFullyPaid,
+      coverage_end: "2027-01-05",
+      days_left: 31,
+      bills: [
+        {
+          id: "bill-current-running",
+          membership_id: "ms-1",
+          membership_plan_id: "plan-1",
+          billing_period: "2026-12",
+          period_start: "2026-12-07",
+          period_end: "2027-01-05",
+          due_date: "2027-01-05",
+          expected_amount: 1000,
+          paid_amount: 0,
+          discount_amount: 0,
+          remaining_amount: 1000,
+          status: "CURRENT",
+          coverage_kind: "cycle",
+        },
+      ],
+    };
+    mocks.getPaymentSummary.mockResolvedValue(postpaidCurrentSummary);
+    mocks.createPayment.mockResolvedValue({ id: "pay-ahead" } as PaymentResponse);
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => { }}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => { }}
+        />
+      </ToastProvider>,
+    );
+
+    const currentPeriodCell = await screen.findByText(/7 Dec 2026 to 5 Jan 2027/i);
+    const currentRow = currentPeriodCell.closest("tr");
+    expect(currentRow).not.toBeNull();
+    expect(within(currentRow!).getAllByText("Current").length).toBeGreaterThan(0);
+
+    const upcomingPeriodCell = screen.getByText(/6 Jan 2027 to 4 Feb 2027/i);
+    const upcomingRow = upcomingPeriodCell.closest("tr");
+    expect(upcomingRow).not.toBeNull();
+    expect(within(upcomingRow!).getByText("Upcoming")).toBeInTheDocument();
+
+    expect(screen.getByText(/Selected Total \(0 of 2 periods\)/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /add upcoming period/i }));
+    expect(screen.getByText(/5 Feb 2027 to 6 Mar 2027/i)).toBeInTheDocument();
+
+    await user.click(screen.getByText(/7 Dec 2026 to 5 Jan 2027/i));
+    await user.click(screen.getByText(/6 Jan 2027 to 4 Feb 2027/i));
+    await user.click(screen.getByText(/5 Feb 2027 to 6 Mar 2027/i));
+
+    const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
+    expect(amountInput.value).toBe("3000");
+
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+    expect(mocks.createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 3000,
+        bill_ids: [
+          "bill-current-running",
+          "upcoming:2027-01-06:2027-02-04",
+          "upcoming:2027-02-05:2027-03-06",
+        ],
+      }),
+    );
   });
 
   it("previews a prorated custom window and records the coverage payment", async () => {
@@ -445,15 +530,15 @@ describe("RecordPaymentModal period selection", () => {
       <ToastProvider>
         <RecordPaymentModal
           isOpen={true}
-          onClose={() => {}}
+          onClose={() => { }}
           initialMemberId="member-1"
-          onPaymentRecorded={() => {}}
+          onPaymentRecorded={() => { }}
         />
       </ToastProvider>,
     );
 
-    await screen.findByText("Pay for a custom coverage window");
-    await user.click(screen.getByLabelText(/pay for a custom coverage window/i));
+    await screen.findByText("Need custom dates / partial days?");
+    await user.click(screen.getByRole("button", { name: /need custom dates \/ partial days\?/i }));
 
     expect(await screen.findByText("30 of 30")).toBeInTheDocument();
     expect(mocks.previewCustomPayment).toHaveBeenCalledWith(
@@ -500,15 +585,15 @@ describe("RecordPaymentModal period selection", () => {
       <ToastProvider>
         <RecordPaymentModal
           isOpen={true}
-          onClose={() => {}}
+          onClose={() => { }}
           initialMemberId="member-1"
-          onPaymentRecorded={() => {}}
+          onPaymentRecorded={() => { }}
         />
       </ToastProvider>,
     );
 
-    await screen.findByText("Pay for a custom coverage window");
-    await user.click(screen.getByLabelText(/pay for a custom coverage window/i));
+    await screen.findByText("Need custom dates / partial days?");
+    await user.click(screen.getByRole("button", { name: /need custom dates \/ partial days\?/i }));
 
     expect(
       await screen.findByText(
@@ -518,5 +603,374 @@ describe("RecordPaymentModal period selection", () => {
     expect(screen.getByRole("button", { name: /Pay Rs\. 1,000/ })).toBeDisabled();
     expect(mocks.createCustomPayment).not.toHaveBeenCalled();
     expect(mocks.createPayment).not.toHaveBeenCalled();
+  });
+
+  it("hides regular totals while custom coverage is active and restores the draft on return", async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => { }}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => { }}
+        />
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByText(/Selected Total \(4 of 5 periods\)/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /need custom dates \/ partial days\?/i }));
+    expect(screen.queryByText(/Selected Total/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /use period table instead/i }));
+    expect(screen.getByText(/Selected Total \(4 of 5 periods\)/)).toBeInTheDocument();
+  });
+
+  it("gives each row checkbox and discount input an accessible name with its period range", async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => { }}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => { }}
+        />
+      </ToastProvider>,
+    );
+
+    const upcomingCheckbox = await screen.findByRole("checkbox", {
+      name: /select period 25 oct 2026 to 23 nov 2026/i,
+    });
+    expect(upcomingCheckbox).not.toBeChecked();
+    await user.click(upcomingCheckbox);
+
+    const upcomingDiscount = screen.getByRole("spinbutton", {
+      name: /discount for 25 oct 2026 to 23 nov 2026/i,
+    });
+    expect(upcomingDiscount).toBeEnabled();
+  });
+
+  it("keeps the period picker usable when summary is hidden in settings", async () => {
+    const user = userEvent.setup();
+    mocks.getPaymentFormSettings.mockResolvedValue({
+      visible_fields: ["amount", "payment_method", "payment_date"],
+    });
+    mocks.getPaymentSummary.mockResolvedValue(mockSummaryFullyPaid);
+    mocks.createPayment.mockResolvedValue({ id: "pay-no-summary" } as PaymentResponse);
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => { }}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => { }}
+        />
+      </ToastProvider>,
+    );
+
+    const upcomingCheckbox = await screen.findByRole("checkbox", {
+      name: /select period 24 oct 2026 to 22 nov 2026/i,
+    });
+    expect(screen.queryByText("Outstanding Due")).not.toBeInTheDocument();
+    await user.click(upcomingCheckbox);
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+
+    expect(mocks.createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 1000,
+        bill_ids: ["upcoming:2026-10-24:2026-11-22"],
+      }),
+    );
+  });
+
+  it("uses membership billing_cycle_days over edited plan duration_days", async () => {
+    mocks.listActivePlans.mockResolvedValue([{ ...mockPlan, duration_days: 35 }]);
+    mocks.getPaymentSummary.mockResolvedValue({
+      ...mockSummaryFullyPaid,
+      billing_cycle_days: 30,
+    });
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => { }}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => { }}
+        />
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByText(/24 Oct 2026 to 22 Nov 2026/i)).toBeInTheDocument();
+  });
+
+  it("retains the last summary with Retry on refresh failure and reconciles rollover IDs", async () => {
+    const user = userEvent.setup();
+    mocks.getPaymentSummary
+      .mockResolvedValueOnce(mockSummaryFullyPaid)
+      .mockRejectedValueOnce(new Error("Temporary database lock"))
+      .mockResolvedValueOnce({
+        ...mockSummaryFullyPaid,
+        bills: [
+          ...mockSummaryFullyPaid.bills,
+          {
+            id: "bill-rolled-over",
+            membership_id: "ms-1",
+            membership_plan_id: "plan-1",
+            billing_period: "2026-10",
+            period_start: "2026-10-24",
+            period_end: "2026-11-22",
+            due_date: "2026-11-22",
+            expected_amount: 1000,
+            paid_amount: 0,
+            discount_amount: 0,
+            remaining_amount: 1000,
+            status: "CURRENT",
+            coverage_kind: "cycle",
+          },
+        ],
+      });
+    mocks.createPayment.mockResolvedValue({ id: "pay-reconciled" } as PaymentResponse);
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => { }}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => { }}
+        />
+      </ToastProvider>,
+    );
+
+    const upcomingCheckbox = await screen.findByRole("checkbox", {
+      name: /select period 24 oct 2026 to 22 nov 2026/i,
+    });
+    await user.click(upcomingCheckbox);
+    const discountInput = screen.getByRole("spinbutton", {
+      name: /discount for 24 oct 2026 to 22 nov 2026/i,
+    });
+    await user.type(discountInput, "200");
+
+    // Trigger a refresh by changing payment date -> fails, retains summary, shows Retry
+    const dateInput = screen.getByLabelText(/payment date/i);
+    fireEvent.change(dateInput, { target: { value: "2026-12-06" } });
+
+    expect(await screen.findByText("Temporary database lock")).toBeInTheDocument();
+    expect(screen.getByText(/24 Oct 2026 to 22 Nov 2026/i)).toBeInTheDocument();
+
+    // The retained draft cannot be submitted until the new date's summary is accepted.
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+    expect(mocks.createPayment).not.toHaveBeenCalled();
+
+    // Retry succeeds with persisted bill ID -> selection & Rs. 200 discount carry over
+    await user.click(screen.getByRole("button", { name: /^retry$/i }));
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+
+    expect(mocks.getPaymentSummary).toHaveBeenCalledTimes(3);
+    expect(mocks.getPaymentSummary).toHaveBeenNthCalledWith(1, "member-1", "plan-1", "2026-12-05");
+    expect(mocks.getPaymentSummary).toHaveBeenNthCalledWith(2, "member-1", "plan-1", "2026-12-06");
+    expect(mocks.getPaymentSummary).toHaveBeenNthCalledWith(3, "member-1", "plan-1", "2026-12-06");
+
+    expect(mocks.createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 800,
+        bill_ids: ["bill-rolled-over"],
+        discounts: [{ monthly_bill_id: "bill-rolled-over", amount: 200 }],
+      }),
+    );
+  });
+
+  it("drops an upcoming selection when that range is settled on refresh", async () => {
+    vi.setSystemTime(new Date(2026, 11, 10, 12, 0, 0));
+    const user = userEvent.setup();
+    const currentBill: PaymentSummary["bills"][number] = {
+      id: "bill-current-running",
+      membership_id: "ms-1",
+      membership_plan_id: "plan-1",
+      billing_period: "2026-12",
+      period_start: "2026-12-07",
+      period_end: "2027-01-05",
+      due_date: "2027-01-05",
+      expected_amount: 1000,
+      paid_amount: 0,
+      discount_amount: 0,
+      remaining_amount: 1000,
+      status: "CURRENT",
+      coverage_kind: "cycle",
+    };
+    const base: PaymentSummary = {
+      ...mockSummaryFullyPaid,
+      coverage_end: "2027-01-05",
+      bills: [currentBill],
+    };
+    mocks.getPaymentSummary.mockResolvedValueOnce(base).mockResolvedValueOnce({
+      ...base,
+      bills: [
+        currentBill,
+        {
+          ...currentBill,
+          id: "bill-paid-elsewhere",
+          billing_period: "2027-01",
+          period_start: "2027-01-06",
+          period_end: "2027-02-04",
+          due_date: "2027-02-04",
+          paid_amount: 1000,
+          remaining_amount: 0,
+          status: "PAID",
+        },
+      ],
+    });
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => {}}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => {}}
+        />
+      </ToastProvider>,
+    );
+
+    await user.click(await screen.findByText(/6 Jan 2027 to 4 Feb 2027/i));
+    expect(screen.getByText(/Selected Total \(1 of 2 periods\)/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/payment date/i), { target: { value: "2026-12-11" } });
+
+    expect(await screen.findByText(/5 Feb 2027 to 6 Mar 2027/i)).toBeInTheDocument();
+    expect(screen.getByText(/Selected Total \(0 of 2 periods\)/)).toBeInTheDocument();
+    expect((screen.getByLabelText(/amount/i) as HTMLInputElement).value).toBe("0");
+  });
+
+  it("keeps a valid typed amount on refresh and prompts when it no longer fits", async () => {
+    const user = userEvent.setup();
+    mocks.getPaymentSummary
+      .mockResolvedValueOnce(mockSummaryWithPastDuesAndCurrent)
+      .mockResolvedValueOnce(mockSummaryWithPastDuesAndCurrent)
+      .mockResolvedValueOnce({
+        ...mockSummaryWithPastDuesAndCurrent,
+        back_due: 0,
+        outstanding: 1000,
+        bills: [mockSummaryWithPastDuesAndCurrent.bills[3]],
+      });
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => {}}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => {}}
+        />
+      </ToastProvider>,
+    );
+
+    await screen.findAllByText("Rs. 4,000");
+    const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
+    await user.clear(amountInput);
+    await user.type(amountInput, "1500");
+
+    const dateInput = screen.getByLabelText(/payment date/i);
+    fireEvent.change(dateInput, { target: { value: "2026-12-06" } });
+    await waitFor(() => expect(mocks.getPaymentSummary).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(amountInput.value).toBe("1500"));
+    expect(screen.queryByText("Check the payment amount")).not.toBeInTheDocument();
+
+    fireEvent.change(dateInput, { target: { value: "2026-12-07" } });
+    expect(await screen.findByText("Check the payment amount")).toBeInTheDocument();
+    expect(amountInput.value).toBe("1500");
+  });
+
+  it("rejects an empty amount even with a discount, while allowing explicit 0", async () => {
+    const user = userEvent.setup();
+    mocks.getPaymentSummary.mockResolvedValue({
+      ...mockSummaryWithPastDuesAndCurrent,
+      back_due: 0,
+      outstanding: 1000,
+      bills: [mockSummaryWithPastDuesAndCurrent.bills[3]],
+    });
+    mocks.createPayment.mockResolvedValue({ id: "pay-waived" } as PaymentResponse);
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => {}}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => {}}
+        />
+      </ToastProvider>,
+    );
+
+    const discountInput = await screen.findByRole("spinbutton", {
+      name: /discount for 25 sep 2026 to 24 oct 2026/i,
+    });
+    await user.type(discountInput, "1000");
+
+    const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
+    expect(amountInput.value).toBe("0");
+
+    await user.clear(amountInput);
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+    expect(mocks.createPayment).not.toHaveBeenCalled();
+
+    await user.type(amountInput, "0");
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+    expect(mocks.createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 0,
+        bill_ids: ["bill-current"],
+        discounts: [{ monthly_bill_id: "bill-current", amount: 1000 }],
+      }),
+    );
+  });
+
+  it("rejects fractional amounts and hides custom coverage without an active membership", async () => {
+    const user = userEvent.setup();
+    mocks.getPaymentSummary.mockResolvedValue({
+      ...mockSummaryWithPastDuesAndCurrent,
+      back_due: 0,
+      outstanding: 1000,
+      bills: [
+        {
+          ...mockSummaryWithPastDuesAndCurrent.bills[3],
+          id: "period:2026-12-05:2027-01-03",
+          membership_id: "",
+        },
+      ],
+    });
+
+    mocks.createPayment.mockResolvedValue({ id: "pay-whole" } as PaymentResponse);
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => {}}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => {}}
+        />
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByText(/25 Sep 2026 to 24 Oct 2026/i)).toBeInTheDocument();
+    expect(screen.queryByText("Need custom dates / partial days?")).not.toBeInTheDocument();
+
+    const amountInput = screen.getByLabelText(/amount/i) as HTMLInputElement;
+    fireEvent.change(amountInput, { target: { value: "500.5" } });
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+    expect(mocks.createPayment).not.toHaveBeenCalled();
+
+    fireEvent.change(amountInput, { target: { value: "500" } });
+    await user.click(screen.getByRole("button", { name: /^record payment$/i }));
+    expect(mocks.createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        amount: 500,
+        bill_ids: ["period:2026-12-05:2027-01-03"],
+      }),
+    );
   });
 });

@@ -67,6 +67,7 @@ pub struct PaymentResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct PaymentSummary {
     pub plan_price: i64,
+    pub billing_cycle_days: i32,
     /// Back-due: the accumulated shortfall across the member's lapsed/current
     /// cycles for this plan (periods whose shortfall has not yet been settled).
     pub back_due: i64,
