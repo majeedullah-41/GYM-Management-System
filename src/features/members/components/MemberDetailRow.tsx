@@ -69,6 +69,7 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setSummary(null);
     (async () => {
       try {
         const p = await listMemberPayments(member.id);
@@ -91,7 +92,15 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
     return () => {
       cancelled = true;
     };
-  }, [member.id, member.membership_plan_id]);
+  }, [
+    member.id,
+    member.membership_plan_id,
+    member.outstanding_balance,
+    member.days_since_last_payment,
+    member.days_left,
+    member.membership_expiry_date,
+    member.updated_at,
+  ]);
 
   if (loading) {
     return (
@@ -103,6 +112,9 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
 
   const lastPayment = payments.find((payment) => !payment.is_voided);
   const totalPaid = payments.reduce((sum, p) => sum + (p.is_voided ? 0 : p.amount), 0);
+  const daysSinceLastPayment =
+    summary !== null ? summary.days_since_last_payment : member.days_since_last_payment;
+  const daysLeft = summary !== null ? summary.days_left : member.days_left;
   const avatarColor = getAvatarColor(member.full_name);
   // A prepaid balance arrives as a negative; the credit card shows how much is
   // held on account, not a negative amount.
@@ -355,9 +367,7 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
                 Days Since Last Payment
               </span>
               <p className="mt-1 font-medium text-text-primary">
-                {summary?.days_since_last_payment != null
-                  ? `${summary.days_since_last_payment} days`
-                  : "—"}
+                {daysSinceLastPayment != null ? `${daysSinceLastPayment} days` : "—"}
               </p>
             </div>
 
@@ -367,19 +377,19 @@ export function MemberDetailRow({ member, onEdit, onPay, onWhatsApp }: MemberDet
               </span>
               <p
                 className={`mt-1 font-semibold ${
-                  summary?.days_left == null
+                  daysLeft == null
                     ? "text-text-primary"
-                    : summary.days_left < 0
+                    : daysLeft < 0
                       ? "text-red-600"
-                      : summary.days_left <= 7
+                      : daysLeft <= 7
                         ? "text-amber-600"
                         : "text-emerald-700"
                 }`}
               >
-                {summary?.days_left != null
-                  ? summary.days_left < 0
-                    ? `Expired ${Math.abs(summary.days_left)}d ago`
-                    : `${summary.days_left} days`
+                {daysLeft != null
+                  ? daysLeft < 0
+                    ? `Expired ${Math.abs(daysLeft)}d ago`
+                    : `${daysLeft} days`
                   : "—"}
               </p>
             </div>

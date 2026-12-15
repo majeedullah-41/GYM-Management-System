@@ -27,6 +27,7 @@ fn resolve_payment_date(value: Option<&str>) -> Result<String, AppError> {
 }
 
 /// Day-prorated fee for an inclusive coverage window.
+#[allow(dead_code)]
 pub fn prorated_amount(agreed_fee: i64, cycle_days: i64, days: i64) -> i64 {
     billing_service::prorated_amount(agreed_fee, cycle_days, days)
 }
@@ -44,10 +45,10 @@ fn load_membership(conn: &Connection, member_id: &str) -> Result<Membership, App
     })
 }
 
-/// First uncovered day for the membership: the day after the latest recorded
-/// bill, or the billing start date when nothing has been billed yet.
+/// First uncovered day after any paid/partially-paid bill for the membership,
+/// or the billing start date when nothing has been paid yet.
 fn next_start_date(conn: &Connection, membership: &Membership) -> Result<String, AppError> {
-    match billing_repository::latest_bill_end(conn, &membership.id)? {
+    match billing_repository::latest_paid_bill_end(conn, &membership.id)? {
         Some(end) => Ok((parse_date(&end)? + Duration::days(1))
             .format("%Y-%m-%d")
             .to_string()),
@@ -114,10 +115,11 @@ pub fn preview(
     let from_str = from.format("%Y-%m-%d").to_string();
     let to_str = to.format("%Y-%m-%d").to_string();
     let cycle_days = i64::from(membership.billing_cycle_days);
-    let amount = prorated_amount(membership.agreed_fee, cycle_days, days);
+    // Keep custom coverage fee equal to the member's agreed monthly fee regardless of day count.
+    let amount = membership.agreed_fee;
     let next_start = next_start_date(conn, &membership)?;
     let overlaps =
-        billing_repository::bill_overlaps_range(conn, &membership.id, &from_str, &to_str)?;
+        billing_repository::paid_bill_overlaps_range(conn, &membership.id, &from_str, &to_str)?;
 
     Ok(CustomCoveragePreview {
         member_id: member_id.to_string(),
@@ -132,7 +134,7 @@ pub fn preview(
         next_start_date: next_start.clone(),
         overlaps,
         error: overlaps.then(|| {
-            format!("This window overlaps existing coverage. Start on or after {next_start}.")
+            format!("This window overlaps a paid period. Start on or after {next_start}.")
         }),
     })
 }
@@ -167,7 +169,7 @@ pub fn create(
     }
     let from = parse_date(&request.from_date)?;
     let to = parse_date(&request.to_date)?;
-    let days = window_days(from, to)?;
+    let _days = window_days(from, to)?;
     let from_str = from.format("%Y-%m-%d").to_string();
     let to_str = to.format("%Y-%m-%d").to_string();
     let payment_date = resolve_payment_date(request.payment_date.as_deref())?;
@@ -239,7 +241,7 @@ pub fn create(
         ));
     }
 
-    if billing_repository::bill_overlaps_range(&tx, &membership.id, &from_str, &to_str)? {
+    if billing_repository::paid_bill_overlaps_range(&tx, &membership.id, &from_str, &to_str)? {
         // If a concurrent request with the same idempotency key already committed this
         // custom window, recover and return its receipt instead of failing on overlap.
         if let Some(ref key) = request.idempotency_key {
@@ -264,12 +266,16 @@ pub fn create(
         }
         let next = next_start_date(&tx, &membership)?;
         return Err(AppError::ConflictError(format!(
-            "Coverage {from_str} to {to_str} overlaps an existing period. Choose a start on or after {next}."
+            "Coverage {from_str} to {to_str} overlaps a paid period. Choose a start on or after {next}."
         )));
     }
 
-    let cycle_days = i64::from(membership.billing_cycle_days);
-    let amount = prorated_amount(membership.agreed_fee, cycle_days, days);
+    // Replace any untouched unpaid bills covered by this custom date window so
+    // adjusting the billing cycle date does not leave behind duplicate unpaid dues.
+    billing_repository::delete_overlapping_unpaid_bills(&tx, &membership.id, &from_str, &to_str)?;
+
+    // Keep custom coverage fee equal to the member's agreed monthly fee regardless of day count.
+    let amount = membership.agreed_fee;
     if let Some(expected) = request.expected_amount {
         if expected != amount {
             return Err(AppError::ConflictError(
@@ -370,6 +376,7 @@ pub fn create(
         return Err(err);
     }
     billing_service::allocate_payment(&tx, &payment.id, std::slice::from_ref(&bill), amount, &now)?;
+    billing_service::ensure_monthly_billing_generated(&tx, &request.member_id)?;
 
     let receipt = Receipt {
         id: uuid::Uuid::new_v4().to_string(),
@@ -454,7 +461,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(preview.days, 10);
-        assert_eq!(preview.amount, 1000);
+        assert_eq!(preview.amount, 3000);
+
+        // Windows longer than 30 days also keep the same monthly fee.
+        let long_end = start + Duration::days(44);
+        let long_preview = super::preview(
+            &conn,
+            &member_id,
+            &start.format("%Y-%m-%d").to_string(),
+            &long_end.format("%Y-%m-%d").to_string(),
+        )
+        .unwrap();
+        assert_eq!(long_preview.days, 45);
+        assert_eq!(long_preview.amount, 3000);
 
         let payment = create(
             &conn,
@@ -472,7 +491,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(payment.amount, 1000);
+        assert_eq!(payment.amount, 3000);
         assert_eq!(payment.membership_start_date, start.format("%Y-%m-%d").to_string());
         assert_eq!(payment.membership_expiry_date, end.format("%Y-%m-%d").to_string());
 
@@ -481,8 +500,8 @@ mod tests {
             .iter()
             .find(|b| b.coverage_kind == "custom")
             .expect("custom bill");
-        assert_eq!(custom.expected_amount, 1000);
-        assert_eq!(custom.paid_amount, 1000);
+        assert_eq!(custom.expected_amount, 3000);
+        assert_eq!(custom.paid_amount, 3000);
         assert_eq!(custom.status, "PAID");
         assert_eq!(
             billing_service::paid_through(&conn, &member_id).unwrap().as_deref(),
@@ -495,6 +514,17 @@ mod tests {
         let conn = test_db();
         let (member_id, plan_id) = setup(&conn);
         let today = parse_date(&today_iso()).unwrap();
+        // Settle the initial cycle first so overlapping it must be rejected.
+        let initial_bills = billing_repository::list_member_bills(&conn, &member_id).unwrap();
+        billing_repository::set_bill_paid(
+            &conn,
+            &initial_bills[0].id,
+            3000,
+            "PAID",
+            &now_iso8601(),
+        )
+        .unwrap();
+
         let result = create(
             &conn,
             CreateCustomPaymentRequest {
@@ -511,6 +541,50 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(AppError::ConflictError(_))));
+    }
+
+    #[test]
+    fn adjusting_unpaid_current_period_replaces_it_without_double_charging() {
+        let conn = test_db();
+        let (member_id, plan_id) = setup(&conn);
+        let today = parse_date(&today_iso()).unwrap();
+        let adjusted_end = today + Duration::days(14);
+
+        // Initial cycle is unpaid; adjusting its end date replaces it cleanly.
+        let preview = super::preview(
+            &conn,
+            &member_id,
+            &today.format("%Y-%m-%d").to_string(),
+            &adjusted_end.format("%Y-%m-%d").to_string(),
+        )
+        .unwrap();
+        assert!(!preview.overlaps);
+        assert_eq!(preview.amount, 3000);
+
+        let payment = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id: member_id.clone(),
+                membership_plan_id: plan_id,
+                from_date: today.format("%Y-%m-%d").to_string(),
+                to_date: adjusted_end.format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: Some(3000),
+                idempotency_key: Some("adjust-unpaid".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(payment.amount, 3000);
+
+        let bills = billing_repository::list_member_bills(&conn, &member_id).unwrap();
+        assert_eq!(bills.len(), 1, "original unpaid cycle should be replaced");
+        assert_eq!(bills[0].period_start, today.format("%Y-%m-%d").to_string());
+        assert_eq!(bills[0].period_end, adjusted_end.format("%Y-%m-%d").to_string());
+        assert_eq!(bills[0].status, "PAID");
+        assert_eq!(billing_service::outstanding_amount(&conn, &member_id).unwrap(), 0);
     }
 
     #[test]
@@ -740,5 +814,236 @@ mod tests {
         )
         .unwrap();
         assert_ne!(rebooked.id, first.id);
+    }
+
+    #[test]
+    fn replacing_unpaid_cycle_rebuilds_subsequent_cycles_without_gap() {
+        let conn = test_db();
+        let now = now_iso8601();
+        let today = parse_date(&today_iso()).unwrap();
+        let start = today - Duration::days(45);
+        let start_str = start.format("%Y-%m-%d").to_string();
+
+        conn.execute(
+            "INSERT INTO membership_plans (id, name, duration_days, price, is_active, created_at, updated_at) \
+             VALUES ('plan-1', 'Monthly', 30, 3000, 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO members (id, member_number, full_name, is_archived, created_at, updated_at) \
+             VALUES ('m-shift', 'GYM-000010', 'Shift Member', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        billing_service::create_membership_for_plan(&conn, "m-shift", "plan-1", &start_str, None)
+            .unwrap();
+
+        let initial_bills = billing_repository::list_member_bills(&conn, "m-shift").unwrap();
+        assert_eq!(initial_bills.len(), 2);
+        let old_second_start = initial_bills[1].period_start.clone();
+
+        // Replace the first 30-day cycle with a 15-day custom window.
+        let custom_end = start + Duration::days(14);
+        create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id: "m-shift".into(),
+                membership_plan_id: "plan-1".into(),
+                from_date: start_str.clone(),
+                to_date: custom_end.format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("shift-custom-1".into()),
+            },
+        )
+        .unwrap();
+
+        let summary = billing_service::get_billing_summary(&conn, "m-shift").unwrap();
+        assert!(
+            !summary.bills.iter().any(|b| b.period_start == old_second_start),
+            "stale subsequent unpaid cycle should be rebuilt"
+        );
+        assert_eq!(summary.bills[0].period_start, start_str);
+        assert_eq!(
+            summary.bills[0].period_end,
+            custom_end.format("%Y-%m-%d").to_string()
+        );
+        assert_eq!(summary.bills[0].status, "PAID");
+
+        let expected_next_start = (custom_end + Duration::days(1)).format("%Y-%m-%d").to_string();
+        let expected_next_end = (custom_end + Duration::days(30)).format("%Y-%m-%d").to_string();
+        assert_eq!(summary.bills[1].period_start, expected_next_start);
+        assert_eq!(summary.bills[1].period_end, expected_next_end);
+        assert_eq!(summary.bills[1].expected_amount, 3000);
+        for pair in summary.bills.windows(2) {
+            let prev_end = parse_date(&pair[0].period_end).unwrap();
+            let next_start = parse_date(&pair[1].period_start).unwrap();
+            assert_eq!(prev_end + Duration::days(1), next_start);
+        }
+    }
+
+    #[test]
+    fn voiding_custom_payment_restores_replaced_unpaid_cycle() {
+        let conn = test_db();
+        let now = now_iso8601();
+        let today = parse_date(&today_iso()).unwrap();
+        let start = today - Duration::days(45);
+        let start_str = start.format("%Y-%m-%d").to_string();
+
+        conn.execute(
+            "INSERT INTO membership_plans (id, name, duration_days, price, is_active, created_at, updated_at) \
+             VALUES ('plan-1', 'Monthly', 30, 3000, 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO members (id, member_number, full_name, is_archived, created_at, updated_at) \
+             VALUES ('m-void', 'GYM-000011', 'Void Restore Member', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        billing_service::create_membership_for_plan(&conn, "m-void", "plan-1", &start_str, None)
+            .unwrap();
+
+        let bills = billing_repository::list_member_bills(&conn, "m-void").unwrap();
+        assert_eq!(bills.len(), 2);
+        let first = &bills[0];
+        let second = &bills[1];
+
+        // Pay the first cycle; leave the second cycle unpaid.
+        payment_service::create_payment(
+            &conn,
+            crate::dto::payment::CreatePaymentRequest {
+                member_id: "m-void".into(),
+                membership_plan_id: "plan-1".into(),
+                amount: first.expected_amount,
+                payment_method: "Cash".into(),
+                payment_date: today_iso(),
+                payment_month: None,
+                description: None,
+                reference: None,
+                notes: None,
+                idempotency_key: Some("void-restore-first".into()),
+                discounts: None,
+                bill_ids: Some(vec![first.id.clone()]),
+            },
+        )
+        .unwrap();
+
+        // Replace the second unpaid cycle with a shorter custom window (so a shifted cycle also generates).
+        let second_start = parse_date(&second.period_start).unwrap();
+        let custom_end = second_start + Duration::days(9);
+        let custom_payment = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id: "m-void".into(),
+                membership_plan_id: "plan-1".into(),
+                from_date: second.period_start.clone(),
+                to_date: custom_end.format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("void-restore-custom".into()),
+            },
+        )
+        .unwrap();
+
+        // Void the custom payment and verify the original unpaid cycle is restored immediately.
+        payment_service::void_payment(&conn, &custom_payment.id, "wrong adjustment").unwrap();
+
+        let restored_bills = billing_repository::list_member_bills(&conn, "m-void").unwrap();
+        assert!(!restored_bills.iter().any(|b| b.coverage_kind == "custom"));
+        assert_eq!(restored_bills.len(), 2);
+        assert_eq!(restored_bills[1].period_start, second.period_start);
+        assert_eq!(restored_bills[1].period_end, second.period_end);
+        assert_eq!(restored_bills[1].paid_amount, 0);
+        assert_eq!(restored_bills[1].expected_amount, 3000);
+    }
+
+    #[test]
+    fn voiding_custom_payment_on_closed_membership_restores_replaced_cycle() {
+        let conn = test_db();
+        let now = now_iso8601();
+        let today = parse_date(&today_iso()).unwrap();
+        let start = today - Duration::days(45);
+        let start_str = start.format("%Y-%m-%d").to_string();
+
+        conn.execute(
+            "INSERT INTO membership_plans (id, name, duration_days, price, is_active, created_at, updated_at) \
+             VALUES ('plan-1', 'Monthly', 30, 3000, 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO members (id, member_number, full_name, is_archived, created_at, updated_at) \
+             VALUES ('m-closed', 'GYM-000012', 'Closed Void Member', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        billing_service::create_membership_for_plan(&conn, "m-closed", "plan-1", &start_str, None)
+            .unwrap();
+
+        let bills = billing_repository::list_member_bills(&conn, "m-closed").unwrap();
+        assert_eq!(bills.len(), 2);
+        let first = &bills[0];
+        let second = &bills[1];
+
+        payment_service::create_payment(
+            &conn,
+            crate::dto::payment::CreatePaymentRequest {
+                member_id: "m-closed".into(),
+                membership_plan_id: "plan-1".into(),
+                amount: first.expected_amount,
+                payment_method: "Cash".into(),
+                payment_date: today_iso(),
+                payment_month: None,
+                description: None,
+                reference: None,
+                notes: None,
+                idempotency_key: Some("closed-void-first".into()),
+                discounts: None,
+                bill_ids: Some(vec![first.id.clone()]),
+            },
+        )
+        .unwrap();
+
+        let second_start = parse_date(&second.period_start).unwrap();
+        let custom_end = second_start + Duration::days(9);
+        let custom_payment = create(
+            &conn,
+            CreateCustomPaymentRequest {
+                member_id: "m-closed".into(),
+                membership_plan_id: "plan-1".into(),
+                from_date: second.period_start.clone(),
+                to_date: custom_end.format("%Y-%m-%d").to_string(),
+                payment_method: "Cash".into(),
+                payment_date: None,
+                payment_month: None,
+                notes: None,
+                expected_amount: None,
+                idempotency_key: Some("closed-void-custom".into()),
+            },
+        )
+        .unwrap();
+
+        // Close the membership before voiding the custom payment.
+        billing_service::end_active_membership(&conn, "m-closed", "terminated", &today_iso())
+            .unwrap();
+
+        payment_service::void_payment(&conn, &custom_payment.id, "closed membership void").unwrap();
+
+        let restored_bills = billing_repository::list_member_bills(&conn, "m-closed").unwrap();
+        assert!(!restored_bills.iter().any(|b| b.coverage_kind == "custom"));
+        assert_eq!(restored_bills.len(), 2);
+        assert_eq!(restored_bills[1].period_start, second.period_start);
+        assert_eq!(restored_bills[1].period_end, second.period_end);
+        assert_eq!(restored_bills[1].paid_amount, 0);
+        assert_eq!(restored_bills[1].expected_amount, 3000);
     }
 }

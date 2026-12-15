@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Info, Plus, Search } from "lucide-react";
+import { Calendar, ChevronDown, ChevronRight, Info, Plus, Search } from "lucide-react";
 import { Modal } from "../../../components/ui/Modal";
 import { Button } from "../../../components/ui/Button";
 import { Select } from "../../../components/ui/Select";
@@ -657,10 +657,30 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
       setCustomLoading(false);
       return;
     }
+    // Start from the earliest untouched unpaid period so the operator can adjust its
+    // dates cleanly (e.g. aligning the next cycle to the 1st of the month).
+    const firstUnpaid = summary?.bills
+      .filter((b) => b.paid_amount === 0 && b.discount_amount === 0 && b.remaining_amount > 0)
+      .slice()
+      .sort((a, b) => a.period_start.localeCompare(b.period_start))[0];
+    if (firstUnpaid) {
+      setCustomFrom(firstUnpaid.period_start);
+      setCustomTo(firstUnpaid.period_end);
+      return;
+    }
+    const touchedEnds = (summary?.bills ?? [])
+      .filter((b) => b.paid_amount > 0 || b.discount_amount > 0 || b.remaining_amount === 0)
+      .map((b) => b.period_end)
+      .sort();
+    const latestTouchedEnd = touchedEnds[touchedEnds.length - 1];
     const nextStart =
-      summary?.coverage_end != null
-        ? addDays(summary.coverage_end, 1)
-        : (summary?.membership_start_date ?? todayStr);
+      latestTouchedEnd != null
+        ? addDays(latestTouchedEnd, 1)
+        : summary?.paid_through != null
+          ? addDays(summary.paid_through, 1)
+          : summary?.coverage_end != null
+            ? addDays(summary.coverage_end, 1)
+            : (summary?.membership_start_date ?? todayStr);
     const cycleDays = summary?.billing_cycle_days ?? selectedPlan?.duration_days ?? 30;
     setCustomFrom(nextStart);
     setCustomTo(addDays(nextStart, cycleDays - 1));
@@ -1193,8 +1213,22 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                           {summary.days_since_last_payment ?? "—"}
                         </span>
                         {" • "}Days left:{" "}
-                        <span className="font-medium text-text-primary">
-                          {summary.days_left ?? "—"}
+                        <span
+                          className={`font-medium ${
+                            summary.days_left == null
+                              ? "text-text-primary"
+                              : summary.days_left < 0
+                                ? "text-red-600"
+                                : summary.days_left <= 7
+                                  ? "text-amber-600"
+                                  : "text-emerald-700"
+                          }`}
+                        >
+                          {summary.days_left != null
+                            ? summary.days_left < 0
+                              ? `Expired ${Math.abs(summary.days_left)}d ago`
+                              : `${summary.days_left} days`
+                            : "—"}
                         </span>
                       </div>
                     </div>
@@ -1209,7 +1243,7 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                         </div>
                         <div className="text-xs text-text-muted">
                           {customEnabled
-                            ? "Custom coverage does not settle existing bills"
+                            ? "Custom dates replace overlapping unpaid periods"
                             : `${selectedPeriods.length} of ${tablePeriods.length} selected to pay`}
                           {!customEnabled &&
                             unselectedDuesTotal > 0 &&
@@ -1237,8 +1271,8 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                         <div className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/90 p-2.5 text-xs text-blue-800 dark:border-blue-800/40 dark:bg-blue-950/20 dark:text-blue-300">
                           <Info size={15} className="shrink-0 text-blue-600 dark:text-blue-400" />
                           <span>
-                            Existing periods are shown for reference only. This custom coverage
-                            payment does not settle them.
+                            Unpaid periods covered by your custom dates will be replaced by this
+                            paid window. Already paid periods cannot be overlapped.
                           </span>
                         </div>
                       )}
@@ -1493,8 +1527,9 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                           <button
                             type="button"
                             onClick={() => toggleCustom(!customEnabled)}
-                            className="text-xs font-medium text-text-muted underline-offset-2 hover:text-primary hover:underline"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary/15 transition-colors"
                           >
+                            <Calendar size={14} />
                             {customEnabled
                               ? "← Back to period selection"
                               : "Need custom dates / partial days?"}
@@ -1552,8 +1587,9 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                   </button>
                 </div>
                 <p className="text-xs text-text-muted">
-                  Pay any number of days, prorated from the plan fee. The window cannot overlap an
-                  existing bill.
+                  Cover custom dates at the member&apos;s monthly fee. The window cannot overlap a
+                  paid or partially paid period; untouched unpaid bills in or after this range will
+                  be reset to follow the new end date.
                 </p>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="flex flex-col gap-1.5">
@@ -1605,16 +1641,21 @@ export function RecordPaymentModal({ isOpen, onClose, initialMemberId, onPayment
                       </span>
                     </div>
                     <div className="flex justify-between">
+                      <span className="text-text-muted">Next cycle starts:</span>
+                      <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                        {formatDate(addDays(customPreview.to_date, 1))}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
                       <span className="text-text-muted">Days:</span>
                       <span className="text-text-primary">
                         {customPreview.days} of {customPreview.billing_cycle_days}
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-text-muted">Prorated fee:</span>
+                      <span className="text-text-muted">Monthly fee:</span>
                       <span className="text-text-primary">
-                        {formatCurrency(customPreview.agreed_fee)} × {customPreview.days}/
-                        {customPreview.billing_cycle_days}
+                        {formatCurrency(customPreview.agreed_fee)}
                       </span>
                     </div>
                     <div className="flex justify-between border-t border-border pt-1.5 font-semibold">

@@ -24,6 +24,21 @@ pub fn has_membership_history(conn: &Connection, member_id: &str) -> Result<bool
     Ok(count > 0)
 }
 
+pub fn get_membership_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<Membership>, AppError> {
+    conn.query_row(
+        "SELECT id, member_id, membership_plan_id, enrollment_date, billing_start_date, agreed_fee, \
+         status, status_changed_at, ended_at, created_at, updated_at, billing_cycle_days FROM memberships \
+         WHERE id = ?1",
+        params![id],
+        row_to_membership,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub fn get_latest_membership(
     conn: &Connection,
     member_id: &str,
@@ -169,6 +184,7 @@ pub fn list_outstanding_bills(
 }
 
 /// True when `[start, end]` intersects any existing bill of the membership.
+#[allow(dead_code)]
 pub fn bill_overlaps_range(
     conn: &Connection,
     membership_id: &str,
@@ -184,7 +200,99 @@ pub fn bill_overlaps_range(
     Ok(count > 0)
 }
 
+/// Returns true if `[start, end]` overlaps any bill that already has cash paid
+/// or discount applied. Untouched unpaid bills may be replaced by custom date
+/// adjustments.
+pub fn paid_bill_overlaps_range(
+    conn: &Connection,
+    membership_id: &str,
+    start: &str,
+    end: &str,
+) -> Result<bool, AppError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM monthly_membership_bills \
+         WHERE membership_id=?1 \
+           AND (paid_amount > 0 OR discount_amount > 0 \
+                OR EXISTS (SELECT 1 FROM payment_allocations WHERE monthly_bill_id = monthly_membership_bills.id) \
+                OR EXISTS (SELECT 1 FROM payment_discounts WHERE monthly_bill_id = monthly_membership_bills.id)) \
+           AND NOT (period_end < ?2 OR period_start > ?3)",
+        params![membership_id, start, end],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Removes untouched unpaid bills overlapping `[start, end]` as well as any
+/// subsequent untouched unpaid `cycle` bills starting after `end`, so a custom
+/// date adjustment cleanly replaces the unpaid period and lets billing
+/// generation rebuild subsequent cycles starting at `end + 1`.
+pub fn delete_overlapping_unpaid_bills(
+    conn: &Connection,
+    membership_id: &str,
+    start: &str,
+    end: &str,
+) -> Result<usize, AppError> {
+    let deleted = conn.execute(
+        "DELETE FROM monthly_membership_bills \
+         WHERE membership_id=?1 AND paid_amount = 0 AND discount_amount = 0 \
+           AND ( \
+               NOT (period_end < ?2 OR period_start > ?3) \
+               OR (coverage_kind = 'cycle' AND period_start > ?3) \
+           ) \
+           AND NOT EXISTS (SELECT 1 FROM payment_allocations WHERE monthly_bill_id = monthly_membership_bills.id) \
+           AND NOT EXISTS (SELECT 1 FROM payment_discounts WHERE monthly_bill_id = monthly_membership_bills.id)",
+        params![membership_id, start, end],
+    )?;
+    Ok(deleted)
+}
+
+/// Removes untouched unpaid `cycle` bills on or after `from_start` (plus any
+/// immediately preceding short gap cycle bill) so voiding a custom coverage
+/// payment allows billing generation to restore the original cycle schedule.
+pub fn delete_unpaid_cycle_bills_from(
+    conn: &Connection,
+    membership_id: &str,
+    from_start: &str,
+) -> Result<usize, AppError> {
+    let deleted = conn.execute(
+        "DELETE FROM monthly_membership_bills \
+         WHERE membership_id=?1 AND coverage_kind = 'cycle' \
+           AND paid_amount = 0 AND discount_amount = 0 \
+           AND ( \
+               period_end >= ?2 \
+               OR ( \
+                   period_end = date(?2, '-1 day') \
+                   AND (julianday(period_end) - julianday(period_start) + 1) < ( \
+                       SELECT billing_cycle_days FROM memberships WHERE id = ?1 \
+                   ) \
+               ) \
+           ) \
+           AND NOT EXISTS (SELECT 1 FROM payment_allocations WHERE monthly_bill_id = monthly_membership_bills.id) \
+           AND NOT EXISTS (SELECT 1 FROM payment_discounts WHERE monthly_bill_id = monthly_membership_bills.id)",
+        params![membership_id, from_start],
+    )?;
+    Ok(deleted)
+}
+
+/// The last day covered by any paid or partially-paid bill for the membership.
+pub fn latest_paid_bill_end(
+    conn: &Connection,
+    membership_id: &str,
+) -> Result<Option<String>, AppError> {
+    conn.query_row(
+        "SELECT MAX(period_end) FROM monthly_membership_bills \
+         WHERE membership_id=?1 \
+           AND (paid_amount > 0 OR discount_amount > 0 \
+                OR EXISTS (SELECT 1 FROM payment_allocations WHERE monthly_bill_id = monthly_membership_bills.id) \
+                OR EXISTS (SELECT 1 FROM payment_discounts WHERE monthly_bill_id = monthly_membership_bills.id))",
+        params![membership_id],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
 /// The last day covered by any recorded bill for the membership.
+#[allow(dead_code)]
 pub fn latest_bill_end(
     conn: &Connection,
     membership_id: &str,

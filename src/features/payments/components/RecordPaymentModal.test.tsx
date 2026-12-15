@@ -605,6 +605,110 @@ describe("RecordPaymentModal period selection", () => {
     expect(mocks.createPayment).not.toHaveBeenCalled();
   });
 
+  it("initializes custom dates from the earliest untouched unpaid bill's own period_end", async () => {
+    const user = userEvent.setup();
+    mocks.getPaymentSummary.mockResolvedValue({
+      ...mockSummaryFullyPaid,
+      billing_cycle_days: 30,
+      paid_through: "2026-10-23",
+      coverage_end: "2026-10-23",
+      bills: [
+        ...mockSummaryFullyPaid.bills,
+        {
+          id: "bill-gap",
+          membership_id: "mem-1",
+          membership_plan_id: "plan-1",
+          billing_period: "2026-10",
+          period_start: "2026-10-24",
+          period_end: "2026-10-31",
+          due_date: "2026-10-31",
+          expected_amount: 1000,
+          paid_amount: 0,
+          discount_amount: 0,
+          remaining_amount: 1000,
+          status: "DUE",
+          coverage_kind: "cycle",
+        },
+      ],
+    });
+    mocks.previewCustomPayment.mockResolvedValue(
+      makeCustomPreview({
+        from_date: "2026-10-24",
+        to_date: "2026-10-31",
+        days: 8,
+      }),
+    );
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => {}}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => {}}
+        />
+      </ToastProvider>,
+    );
+
+    await screen.findByText("Need custom dates / partial days?");
+    await user.click(screen.getByRole("button", { name: /need custom dates \/ partial days\?/i }));
+
+    expect(screen.getByLabelText("From")).toHaveValue("2026-10-24");
+    expect(screen.getByLabelText("To")).toHaveValue("2026-10-31");
+  });
+
+  it("starts custom dates after the latest partially paid bill when no untouched unpaid bill exists", async () => {
+    const user = userEvent.setup();
+    mocks.getPaymentSummary.mockResolvedValue({
+      ...mockSummaryFullyPaid,
+      billing_cycle_days: 30,
+      paid_through: "2026-10-23",
+      coverage_end: "2026-10-23",
+      bills: [
+        ...mockSummaryFullyPaid.bills,
+        {
+          id: "bill-partial",
+          membership_id: "mem-1",
+          membership_plan_id: "plan-1",
+          billing_period: "2026-10",
+          period_start: "2026-10-24",
+          period_end: "2026-11-22",
+          due_date: "2026-11-22",
+          expected_amount: 1000,
+          paid_amount: 400,
+          discount_amount: 0,
+          remaining_amount: 600,
+          status: "PARTIALLY_PAID",
+          coverage_kind: "cycle",
+        },
+      ],
+    });
+    mocks.previewCustomPayment.mockResolvedValue(
+      makeCustomPreview({
+        from_date: "2026-11-23",
+        to_date: "2026-12-22",
+        days: 30,
+      }),
+    );
+
+    render(
+      <ToastProvider>
+        <RecordPaymentModal
+          isOpen={true}
+          onClose={() => {}}
+          initialMemberId="member-1"
+          onPaymentRecorded={() => {}}
+        />
+      </ToastProvider>,
+    );
+
+    await screen.findByText("Need custom dates / partial days?");
+    await user.click(screen.getByRole("button", { name: /need custom dates \/ partial days\?/i }));
+
+    expect(screen.getByLabelText("From")).toHaveValue("2026-11-23");
+    expect(screen.getByLabelText("To")).toHaveValue("2026-12-22");
+  });
+
   it("hides regular totals while custom coverage is active and restores the draft on return", async () => {
     const user = userEvent.setup();
     render(

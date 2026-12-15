@@ -1142,9 +1142,34 @@ pub fn void_payment(
     payment_repository::delete_allocations_for_payment(&tx, id)?;
     crate::repositories::billing_repository::delete_payment_discounts_for_payment(&tx, id)?;
     // Voiding a custom coverage payment removes its ad-hoc bill so it does not
-    // become an unpaid due or keep blocking the same dates from being re-booked.
+    // become an unpaid due or keep blocking the same dates from being re-booked,
+    // and rebuilds any untouched unpaid cycles for every affected membership
+    // (including closed memberships) so replaced obligations are restored.
+    let mut removed_custom_by_membership: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for bill_id in &touched_bill_ids {
-        crate::repositories::billing_repository::delete_unreferenced_custom_bill(&tx, bill_id)?;
+        let bill_info = crate::repositories::billing_repository::get_bill(&tx, bill_id)?
+            .map(|b| (b.membership_id, b.period_start));
+        if crate::repositories::billing_repository::delete_unreferenced_custom_bill(&tx, bill_id)? {
+            if let Some((membership_id, custom_start)) = bill_info {
+                removed_custom_by_membership
+                    .entry(membership_id)
+                    .and_modify(|existing| {
+                        if custom_start < *existing {
+                            *existing = custom_start.clone();
+                        }
+                    })
+                    .or_insert(custom_start);
+            }
+        }
+    }
+    for (membership_id, custom_start) in &removed_custom_by_membership {
+        crate::repositories::billing_repository::delete_unpaid_cycle_bills_from(
+            &tx,
+            membership_id,
+            custom_start,
+        )?;
+        crate::services::billing_service::restore_membership_billing(&tx, membership_id)?;
     }
     tx.commit()?;
 

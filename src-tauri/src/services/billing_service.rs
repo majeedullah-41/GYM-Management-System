@@ -230,12 +230,41 @@ pub(crate) fn ensure_billing_generated_at(
     conn: &Connection,
     member_id: &str,
     current: NaiveDate,
-) -> Result<usize, AppError> {    let Some(membership) = ensure_legacy_membership(conn, member_id)? else {
+) -> Result<usize, AppError> {
+    let Some(membership) = ensure_legacy_membership(conn, member_id)? else {
         return Ok(0);
     };
     if membership.status != "active" || membership.ended_at.is_some() {
         return Ok(0);
     }
+    ensure_membership_billing_generated_at(conn, &membership, current, current, false)
+}
+
+/// Restores missing cycle bills for a specific membership — including closed
+/// memberships — through its applicable end date (`min(ended_at, today)` when
+/// closed, or `today` when still open).
+pub(crate) fn restore_membership_billing(
+    conn: &Connection,
+    membership_id: &str,
+) -> Result<usize, AppError> {
+    let Some(membership) = billing_repository::get_membership_by_id(conn, membership_id)? else {
+        return Ok(0);
+    };
+    let today = parse_date(&today_iso())?;
+    let generate_through = match membership.ended_at.as_deref() {
+        Some(ended) => parse_date(ended)?.min(today),
+        None => today,
+    };
+    ensure_membership_billing_generated_at(conn, &membership, generate_through, today, true)
+}
+
+fn ensure_membership_billing_generated_at(
+    conn: &Connection,
+    membership: &Membership,
+    generate_through: NaiveDate,
+    status_as_of: NaiveDate,
+    scope_due_update: bool,
+) -> Result<usize, AppError> {
     let cycle_days = i64::from(membership.billing_cycle_days);
     let enrollment = parse_date(&membership.enrollment_date)?;
     let configured_start = parse_date(&membership.billing_start_date)?;
@@ -253,7 +282,7 @@ pub(crate) fn ensure_billing_generated_at(
     let mut cursor = configured_start.max(enrollment);
     let mut inserted = 0;
     let postpaid = is_postpaid(conn);
-    while cursor <= current {
+    while cursor <= generate_through {
         let following = cursor + Duration::days(cycle_days);
         let period_end = following - Duration::days(1);
         let cursor_str = cursor.format("%Y-%m-%d").to_string();
@@ -293,7 +322,7 @@ pub(crate) fn ensure_billing_generated_at(
                     ),
                     paid_amount: 0,
                     discount_amount: 0,
-                    status: if current < overlap_start {
+                    status: if status_as_of < overlap_start {
                         "CURRENT".into()
                     } else {
                         "DUE".into()
@@ -329,7 +358,9 @@ pub(crate) fn ensure_billing_generated_at(
             expected_amount: membership.agreed_fee,
             paid_amount: 0,
             discount_amount: 0,
-            status: if (postpaid && current < period_end) || (!postpaid && current < following) {
+            status: if (postpaid && status_as_of < period_end)
+                || (!postpaid && status_as_of < following)
+            {
                 "CURRENT".into()
             } else {
                 "DUE".into()
@@ -344,18 +375,32 @@ pub(crate) fn ensure_billing_generated_at(
         cursor = following;
     }
     // A CURRENT row naturally becomes DUE when its plan-duration cycle expires.
-    let current_str = current.format("%Y-%m-%d").to_string();
-    if postpaid {
+    let status_as_of_str = status_as_of.format("%Y-%m-%d").to_string();
+    if scope_due_update {
+        if postpaid {
+            conn.execute(
+                "UPDATE monthly_membership_bills SET status='DUE', updated_at=?1 \
+                 WHERE membership_id=?3 AND period_end <= ?2 AND paid_amount=0 AND status='CURRENT'",
+                rusqlite::params![now, status_as_of_str, membership.id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE monthly_membership_bills SET status='DUE', updated_at=?1 \
+                 WHERE membership_id=?3 AND period_end < ?2 AND paid_amount=0 AND status='CURRENT'",
+                rusqlite::params![now, status_as_of_str, membership.id],
+            )?;
+        }
+    } else if postpaid {
         conn.execute(
             "UPDATE monthly_membership_bills SET status='DUE', updated_at=?1 \
              WHERE period_end <= ?2 AND paid_amount=0 AND status='CURRENT'",
-            rusqlite::params![now, current_str],
+            rusqlite::params![now, status_as_of_str],
         )?;
     } else {
         conn.execute(
             "UPDATE monthly_membership_bills SET status='DUE', updated_at=?1 \
              WHERE period_end < ?2 AND paid_amount=0 AND status='CURRENT'",
-            rusqlite::params![now, current_str],
+            rusqlite::params![now, status_as_of_str],
         )?;
     }
     Ok(inserted)
@@ -645,14 +690,29 @@ pub fn get_billing_summary(
         .map(|b| b.period_end.as_str())
         .max()
         .map(str::to_string)
-        .or(legacy_expiry);
+        .or_else(|| legacy_expiry.clone());
     let today_date = parse_date(&today)?;
     let days_since_last_payment = last_payment_date
         .as_deref()
         .and_then(|value| parse_date(value).ok())
         .map(|date| (today_date - date).num_days());
-    let days_left = coverage_end
+    let initial_cycle_end = if paid_through.is_none() && legacy_expiry.is_none() {
+        bills
+            .iter()
+            .filter(|b| {
+                membership
+                    .as_ref()
+                    .map_or(true, |m| b.membership_id == m.id)
+            })
+            .map(|b| b.period_end.as_str())
+            .min()
+    } else {
+        None
+    };
+    let days_left = paid_through
         .as_deref()
+        .or(legacy_expiry.as_deref())
+        .or(initial_cycle_end)
         .and_then(|value| parse_date(value).ok())
         .map(|date| (date - today_date).num_days());
     Ok(MembershipBillingSummary {
@@ -1154,5 +1214,124 @@ mod tests {
         for pair in bills.windows(2) {
             assert!(pair[0].period_end < pair[1].period_start);
         }
+    }
+
+    #[test]
+    fn days_left_and_days_since_last_payment_adjust_with_payments_under_postpaid() {
+        let (conn, member, plan) = setup();
+        crate::repositories::settings_repository::save_billing_settings(
+            &conn,
+            &crate::repositories::settings_repository::BillingSettings {
+                timing: "postpaid".into(),
+            },
+        )
+        .unwrap();
+
+        let today = parse_date(&today_iso()).unwrap();
+        let start = today - Duration::days(45);
+        create_membership_for_plan(
+            &conn,
+            &member,
+            &plan,
+            &start.format("%Y-%m-%d").to_string(),
+            None,
+        )
+        .unwrap();
+
+        let bills = billing_repository::list_member_bills(&conn, &member).unwrap();
+        assert_eq!(bills.len(), 2, "expected one past bill and one running current bill");
+        let first = &bills[0];
+        let second = &bills[1];
+
+        // Before any payment, days_left counts from the member's first cycle (anchored
+        // to admission/enrollment) — not the running unpaid second cycle — while
+        // days_since_last_payment remains None.
+        let before_any = get_billing_summary(&conn, &member).unwrap();
+        let expected_first_days_left = (parse_date(&first.period_end).unwrap() - today).num_days();
+        assert_eq!(before_any.days_left, Some(expected_first_days_left));
+        assert_eq!(before_any.days_since_last_payment, None);
+
+        // Pay the first period with an older payment date (20 days ago).
+        let earlier_payment_date = (today - Duration::days(20)).format("%Y-%m-%d").to_string();
+        crate::services::payment_service::create_payment(
+            &conn,
+            CreatePaymentRequest {
+                member_id: member.clone(),
+                membership_plan_id: plan.clone(),
+                amount: first.expected_amount,
+                payment_method: "Cash".into(),
+                payment_date: earlier_payment_date,
+                payment_month: None,
+                description: None,
+                reference: None,
+                notes: None,
+                idempotency_key: Some("days-left-first".into()),
+                discounts: None,
+                bill_ids: Some(vec![first.id.clone()]),
+            },
+        )
+        .unwrap();
+
+        let after_first = get_billing_summary(&conn, &member).unwrap();
+        assert_eq!(after_first.days_left, Some(expected_first_days_left));
+        assert_eq!(after_first.days_since_last_payment, Some(20));
+
+        // Pay the running current period today; both days_left and days_since_last_payment adjust.
+        let second_payment = crate::services::payment_service::create_payment(
+            &conn,
+            CreatePaymentRequest {
+                member_id: member.clone(),
+                membership_plan_id: plan,
+                amount: second.expected_amount,
+                payment_method: "Cash".into(),
+                payment_date: today_iso(),
+                payment_month: None,
+                description: None,
+                reference: None,
+                notes: None,
+                idempotency_key: Some("days-left-second".into()),
+                discounts: None,
+                bill_ids: Some(vec![second.id.clone()]),
+            },
+        )
+        .unwrap();
+
+        let after_second = get_billing_summary(&conn, &member).unwrap();
+        let expected_second_days_left =
+            (parse_date(&second.period_end).unwrap() - today).num_days();
+        assert_eq!(after_second.days_left, Some(expected_second_days_left));
+        assert_eq!(after_second.days_since_last_payment, Some(0));
+
+        // Voiding the second payment reverts both metrics to the first payment.
+        crate::services::payment_service::void_payment(
+            &conn,
+            &second_payment.id,
+            "Test void",
+        )
+        .unwrap();
+
+        let after_void = get_billing_summary(&conn, &member).unwrap();
+        assert_eq!(after_void.days_left, Some(expected_first_days_left));
+        assert_eq!(after_void.days_since_last_payment, Some(20));
+    }
+
+    #[test]
+    fn new_member_days_left_starts_from_admission_date() {
+        let (conn, member, plan) = setup();
+        let today = parse_date(&today_iso()).unwrap();
+        let admission = today - Duration::days(10);
+        create_membership_for_plan(
+            &conn,
+            &member,
+            &plan,
+            &admission.format("%Y-%m-%d").to_string(),
+            None,
+        )
+        .unwrap();
+
+        let summary = get_billing_summary(&conn, &member).unwrap();
+        // 30-day plan starting 10 days ago ends 19 days from today.
+        assert_eq!(summary.days_left, Some(19));
+        assert_eq!(summary.days_since_last_payment, None);
     }
 }
