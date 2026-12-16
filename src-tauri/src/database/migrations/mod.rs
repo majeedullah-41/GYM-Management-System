@@ -111,6 +111,11 @@ Migration {
             sql: include_str!("020_idempotency_fingerprint.sql"),
             with_foreign_keys_off: false,
         },
+        Migration {
+            id: "021_enable_admission_fee_field",
+            sql: include_str!("021_enable_admission_fee_field.sql"),
+            with_foreign_keys_off: false,
+        },
     ]
 }
 

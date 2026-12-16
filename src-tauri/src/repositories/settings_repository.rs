@@ -921,4 +921,48 @@ mod tests {
             PaymentFormSettings::default_visible_fields()
         );
     }
+
+    #[test]
+    fn migration_021_adds_admission_fee_to_existing_saved_member_form_fields() {
+        let mut conn = test_db();
+        // Simulate an upgraded client database that saved member_form_visible_fields
+        // before admission_fee existed, and has not yet applied migration 021.
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = '021_enable_admission_fee_field'",
+            [],
+        )
+        .unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        set_setting(
+            &conn,
+            "member_form_visible_fields",
+            r#"["full_name","phone","admission_date","membership_plan_id"]"#,
+            &now,
+        )
+        .unwrap();
+
+        crate::database::migrations::run_migrations(&mut conn).unwrap();
+
+        let loaded = get_member_form_settings(&conn).unwrap();
+        assert!(
+            loaded.visible_fields.contains(&"admission_fee".to_string()),
+            "migration 021 should add admission_fee to pre-existing saved member form fields"
+        );
+
+        // User can still explicitly hide admission_fee afterwards and have it persist.
+        save_member_form_settings(
+            &conn,
+            &MemberFormSettings {
+                visible_fields: vec![
+                    "full_name".to_string(),
+                    "phone".to_string(),
+                    "membership_plan_id".to_string(),
+                ],
+            },
+        )
+        .unwrap();
+        crate::database::migrations::run_migrations(&mut conn).unwrap();
+        let after_hide = get_member_form_settings(&conn).unwrap();
+        assert!(!after_hide.visible_fields.contains(&"admission_fee".to_string()));
+    }
 }

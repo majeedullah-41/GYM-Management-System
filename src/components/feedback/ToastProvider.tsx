@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 
 interface ToastItem {
@@ -80,16 +81,25 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [removeToast],
   );
 
+  const toastContainer =
+    toasts.length > 0 ? (
+      <div
+        className="fixed top-4 right-4 z-[100] flex flex-col gap-2"
+        style={{ zIndex: 9999 }}
+      >
+        {toasts.map((t) => (
+          <ToastEntry key={t.id} toast={t} onRemove={removeToast} />
+        ))}
+      </div>
+    ) : null;
+
   return (
     <ToastContext.Provider value={{ addToast, removeToast }}>
       {children}
-      {toasts.length > 0 && (
-        <div className="fixed top-4 right-4 z-50 flex flex-col gap-2">
-          {toasts.map((t) => (
-            <ToastEntry key={t.id} toast={t} onRemove={removeToast} />
-          ))}
-        </div>
-      )}
+      {toastContainer &&
+        (typeof document !== "undefined"
+          ? createPortal(toastContainer, document.body)
+          : toastContainer)}
     </ToastContext.Provider>
   );
 }
